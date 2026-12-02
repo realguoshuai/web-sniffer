@@ -6,8 +6,8 @@ if (-not (Test-Path $Py)) {
     $Py = "python"
 }
 
-Write-Host "[1/5] Checking build dependencies (pyinstaller, pywebview, imageio-ffmpeg, pillow)..." -ForegroundColor Cyan
-& $Py -m pip install -q pyinstaller pywebview imageio-ffmpeg pillow
+Write-Host "[1/5] Checking build dependencies (pyinstaller, imageio-ffmpeg, pillow)..." -ForegroundColor Cyan
+& $Py -m pip install -q pyinstaller imageio-ffmpeg pillow
 
 Write-Host "[2/5] Preparing bundled ffmpeg.exe..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path ".\bin" | Out-Null
@@ -60,9 +60,6 @@ Remove-Item -Recurse -Force .\build, .\dist\SaveFlow -ErrorAction SilentlyContin
     --add-data "frontend;frontend" `
     --add-data "bin\ffmpeg.exe;bin" `
     --collect-data playwright `
-    --collect-all webview `
-    --collect-all clr_loader `
-    --collect-all pythonnet `
     --collect-submodules yt_dlp `
     --exclude-module IPython `
     --exclude-module jedi `
@@ -73,6 +70,9 @@ Remove-Item -Recurse -Force .\build, .\dist\SaveFlow -ErrorAction SilentlyContin
     --exclude-module tkinter `
     --exclude-module matplotlib `
     --exclude-module numpy `
+    --exclude-module webview `
+    --exclude-module pythonnet `
+    --exclude-module clr_loader `
     --hidden-import uvicorn.logging `
     --hidden-import uvicorn.loops `
     --hidden-import uvicorn.loops.auto `
@@ -91,8 +91,8 @@ SaveFlow 绿色便携桌面版（Windows 免安装 · 独立软件窗口）
 
 使用方法：
 1. 将整个 SaveFlow 文件夹复制到任意 Windows 10 / Windows 11 电脑；
-2. 双击 SaveFlow.exe，直接弹出独立桌面软件窗口（无黑框控制台、无需打开浏览器）；
-3. 无需安装 Python，无需安装 FFmpeg（已内置），自动复用系统自带 Edge / WebView2 内核；
+2. 双击 SaveFlow.exe，直接弹出独立桌面软件窗口（无黑框控制台、与日常浏览器完全隔离不冲突）；
+3. 无需安装 Python，无需安装 FFmpeg（已内置），自动复用系统自带 Edge / Chrome 内核；
 4. 点击软件窗口右上角关闭按钮即可彻底退出，不留后台进程、不写注册表。
 
 注意事项：

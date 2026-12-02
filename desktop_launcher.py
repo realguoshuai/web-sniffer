@@ -5,10 +5,13 @@ import logging
 import os
 import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 import uvicorn
@@ -84,6 +87,46 @@ def _wait_until_healthy(url: str, timeout_sec: float = 15.0) -> bool:
     return False
 
 
+def _launch_isolated_app_window(url: str) -> subprocess.Popen | None:
+    """
+    Launch Edge/Chrome in standalone App window mode (--app=) with a dedicated --user-data-dir.
+    Using an isolated user-data-dir guarantees:
+      1. Zero conflict with any existing elevated/normal Edge browser process;
+      2. Pure desktop software window (no tabs, no address bar);
+      3. Process stays attached until the user closes the SaveFlow window.
+    """
+    profile_dir = Path(tempfile.gettempdir()) / "SaveFlow-AppProfile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    candidates = [
+        Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        Path(os.environ.get("PROGRAMFILES", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        Path(os.environ.get("PROGRAMFILES", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+    ]
+
+    for exe in candidates:
+        if not exe.is_file():
+            continue
+        try:
+            return subprocess.Popen(
+                [
+                    str(exe),
+                    f"--app={url}",
+                    f"--user-data-dir={profile_dir}",
+                    "--window-size=540,860",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            continue
+    return None
+
+
 def main() -> None:
     _setup_windowed_logging()
     logger = logging.getLogger("saveflow.desktop")
@@ -95,7 +138,6 @@ def main() -> None:
     port = _find_free_port(int(os.environ.get("PORT", "7860")))
     ffmpeg_bin = _locate_ffmpeg()
 
-    # Configure local-only desktop mode before importing FastAPI app.
     os.environ["HOST"] = "127.0.0.1"
     os.environ["PORT"] = str(port)
     os.environ["FFMPEG_BIN"] = ffmpeg_bin
@@ -132,28 +174,22 @@ def main() -> None:
         server.should_exit = True
         return
 
-    import webview
-
-    webview.settings["ALLOW_DOWNLOADS"] = True
-    webview.create_window(
-        title="SaveFlow · 网页媒体与文件嗅探",
-        url=url,
-        width=540,
-        height=860,
-        min_size=(400, 620),
-        resizable=True,
-        text_select=True,
-    )
-
-    try:
-        webview.start(gui="edgechromium", private_mode=False)
-    except Exception:
-        logger.exception("WebView2 failed; retrying with default GUI backend.")
-        webview.start(private_mode=False)
-    finally:
-        logger.info("Desktop window closed; shutting down SaveFlow server.")
-        server.should_exit = True
-        server_thread.join(timeout=4.0)
+    app_proc = _launch_isolated_app_window(url)
+    if app_proc is not None:
+        logger.info("Opened isolated desktop App window (PID=%s)", app_proc.pid)
+        try:
+            app_proc.wait()
+        finally:
+            logger.info("App window closed; shutting down SaveFlow server.")
+            server.should_exit = True
+            server_thread.join(timeout=4.0)
+    else:
+        logger.warning("Neither Edge nor Chrome found; falling back to default browser.")
+        webbrowser.open(url)
+        try:
+            server_thread.join()
+        except KeyboardInterrupt:
+            server.should_exit = True
 
 
 if __name__ == "__main__":
