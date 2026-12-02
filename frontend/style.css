@@ -134,8 +134,14 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 12px;
+}
+
+.sub-cta-buttons {
+  display: flex;
+  gap: 6px;
 }
 
 .advanced-box {
@@ -352,6 +358,70 @@ body {
 .badge-warn {
   background: var(--warning-bg);
   color: var(--warning-text);
+}
+
+.badge-direct {
+  background: rgba(22, 163, 74, 0.13);
+  color: #15803d;
+}
+
+.novel-box {
+  max-width: 480px;
+}
+
+.novel-modal-content {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.novel-summary {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.novel-range-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.novel-range-row label {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.novel-range-row input {
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1.5px solid var(--border);
+  background: var(--surface-muted);
+  font-size: 15px;
+  color: var(--text);
+}
+
+.range-sep {
+  padding-bottom: 10px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.novel-chapter-preview {
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--surface-muted);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-line;
 }
 
 .warnings {

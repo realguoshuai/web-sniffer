@@ -43,7 +43,8 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp"}
 FILE_EXTENSIONS = {
     ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz",
     ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-    ".epub", ".csv", ".txt", ".md", ".apk", ".dmg", ".exe", ".msi", ".iso",
+    ".epub", ".mobi", ".azw3", ".azw", ".fb2", ".umd", ".chm", ".djvu", ".rtf",
+    ".csv", ".txt", ".md", ".torrent", ".apk", ".dmg", ".exe", ".msi", ".iso",
 }
 FILE_MIME_PREFIXES = (
     "application/pdf",
@@ -58,6 +59,9 @@ FILE_MIME_PREFIXES = (
     "application/x-bzip2",
     "application/x-xz",
     "application/epub+zip",
+    "application/x-mobipocket-ebook",
+    "application/x-bittorrent",
+    "application/rtf",
     "application/msword",
     "application/vnd.ms-excel",
     "application/vnd.ms-powerpoint",
@@ -65,6 +69,7 @@ FILE_MIME_PREFIXES = (
     "application/octet-stream",
     "application/vnd.android.package-archive",
 )
+MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:[a-zA-Z0-9]{16,64}[^\s\"'<>]*", re.IGNORECASE)
 IGNORED_IMAGE_MIME = ("svg", "x-icon", "vnd.microsoft.icon")
 
 FORWARD_HEADER_ALLOWLIST = ("referer", "origin", "user-agent", "cookie", "accept-language")
@@ -119,6 +124,7 @@ class MediaItem:
     ytdlp_format: str | None = None
     page_url: str | None = None
     local_path: str | None = None
+    direct_ok: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,6 +135,7 @@ class MediaItem:
             "ext": self.ext,
             "is_hls": self.is_hls,
             "requires_job": bool(self.is_hls or self.ytdlp_format),
+            "direct_ok": self.direct_ok,
             "size": self.size,
             "width": self.width,
             "height": self.height,
@@ -192,6 +199,15 @@ class MediaStore:
     def get(self, media_id: str) -> StoredMedia | None:
         self.prune()
         return self._entries.get(media_id)
+
+
+def _normalize_public_share_url(url: str) -> str:
+    """Convert well-known public share links (e.g., Dropbox dl=0) into direct download links."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("dropbox.com") and "dl=0" in parsed.query:
+        return url.replace("dl=0", "dl=1", 1)
+    return url
 
 
 def _extract_cd_filename(content_disposition: str) -> str | None:
@@ -380,7 +396,8 @@ DOM_EXTRACT_JS = r"""
   const FILE_EXTS = [
     '.pdf', '.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz',
     '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
-    '.epub', '.csv', '.txt', '.apk', '.dmg', '.exe', '.msi', '.iso'
+    '.epub', '.mobi', '.azw3', '.azw', '.fb2', '.umd', '.chm', '.djvu', '.rtf',
+    '.csv', '.txt', '.torrent', '.apk', '.dmg', '.exe', '.msi', '.iso'
   ];
   const AUDIO_EXTS = ['.mp3', '.m4a', '.aac', '.ogg', '.opus', '.wav', '.flac', '.wma'];
 
@@ -478,7 +495,13 @@ DOM_EXTRACT_JS = r"""
   }
 
   for (const link of document.querySelectorAll('a[href]')) {
-    const abs = toAbs(link.getAttribute('href'));
+    const rawHref = (link.getAttribute('href') || '').trim();
+    if (/^magnet:\?xt=/i.test(rawHref)) {
+      const mName = (link.textContent || '').trim().slice(0, 80);
+      files.push({ url: rawHref, name: mName || null, isMagnet: true });
+      continue;
+    }
+    const abs = toAbs(rawHref);
     if (!abs) continue;
     const p = pathnameOf(abs);
     const hasDownloadAttr = link.hasAttribute('download');
@@ -720,6 +743,7 @@ class SnifferEngine:
                                 urlparse(current_url).netloc, kind, ext, 1, preferred_name=preferred
                             ),
                             label="直链资源",
+                            direct_ok=bool(not is_hls and not custom_cookie),
                         )
                         self._store.register(item, store_headers)
                         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -746,8 +770,9 @@ class SnifferEngine:
         custom_cookie: str | None = None,
     ) -> SniffResult:
         started = time.perf_counter()
+        normalized_input = _normalize_public_share_url(url.strip())
         validated_url = await validate_public_url(
-            url, allow_private=self._settings.allow_private_urls
+            normalized_input, allow_private=self._settings.allow_private_urls
         )
         ua = MOBILE_UA if mobile_mode else DESKTOP_UA
         clean_cookie = (custom_cookie or "").strip() or None
@@ -1195,6 +1220,26 @@ class SnifferEngine:
                     f_url = f_item.get("url")
                     if not f_url or f_url in captured:
                         continue
+                    if f_item.get("isMagnet") or f_url.lower().startswith("magnet:?"):
+                        captured[f_url] = (
+                            {
+                                "kind": "file",
+                                "url": f_url,
+                                "mime": "text/plain",
+                                "ext": "magnet",
+                                "is_hls": False,
+                                "size": None,
+                                "width": None,
+                                "height": None,
+                                "duration": None,
+                                "poster": None,
+                                "source": "magnet",
+                                "preferred_name": f_item.get("name") or "磁力链接",
+                                "direct_ok": True,
+                            },
+                            {},
+                        )
+                        continue
                     ext = _guess_extension(f_url, "", "file", False)
                     url_basename = unquote(Path(urlparse(f_url).path).name)
                     pref = f_item.get("name") or (url_basename if "." in url_basename else None)
@@ -1214,6 +1259,37 @@ class SnifferEngine:
                             "preferred_name": pref,
                         },
                         frame_headers,
+                    )
+
+            # Scan page HTML for inline magnet links (text-only magnet URIs not wrapped in <a>).
+            for frame in page.frames:
+                try:
+                    html_text = await frame.content()
+                except Exception:
+                    continue
+                for m in MAGNET_RE.finditer(html_text):
+                    mag_url = m.group(0).replace("&amp;", "&")
+                    if mag_url in captured:
+                        continue
+                    dn_match = re.search(r"[?&]dn=([^&]+)", mag_url)
+                    dn_name = unquote(dn_match.group(1)).replace("+", " ") if dn_match else "磁力链接"
+                    captured[mag_url] = (
+                        {
+                            "kind": "file",
+                            "url": mag_url,
+                            "mime": "text/plain",
+                            "ext": "magnet",
+                            "is_hls": False,
+                            "size": None,
+                            "width": None,
+                            "height": None,
+                            "duration": None,
+                            "poster": None,
+                            "source": "magnet",
+                            "preferred_name": dn_name[:80],
+                            "direct_ok": True,
+                        },
+                        {},
                     )
 
             has_video = any(m["kind"] == "video" for m, _ in captured.values())
@@ -1259,6 +1335,9 @@ class SnifferEngine:
         raw_files: list[tuple[dict[str, Any], dict[str, str]]] = []
 
         for meta, headers in captured.values():
+            if meta.get("source") == "magnet":
+                raw_files.append((meta, headers))
+                continue
             try:
                 await validate_public_url(
                     meta["url"], allow_private=self._settings.allow_private_urls
@@ -1280,6 +1359,10 @@ class SnifferEngine:
             self._verify_unconfirmed(raw_audios, kind="audio"),
             self._verify_unconfirmed(raw_files, kind="file"),
         )
+
+        # Probe whether resources allow direct phone downloads without Referer/Cookie (0 server bandwidth!).
+        if not custom_cookie:
+            await self._probe_direct_ok(raw_videos + raw_audios + raw_files, ua=ua)
 
         raw_videos.sort(
             key=lambda pair: (
@@ -1324,6 +1407,7 @@ class SnifferEngine:
                 filename=_build_filename(
                     page_title, "video", meta["ext"], idx, preferred_name=meta.get("preferred_name")
                 ),
+                direct_ok=bool(meta.get("direct_ok", False)),
             )
             self._store.register(item, headers)
             videos.append(item)
@@ -1341,6 +1425,7 @@ class SnifferEngine:
                 filename=_build_filename(
                     page_title, "audio", meta["ext"], idx, preferred_name=meta.get("preferred_name")
                 ),
+                direct_ok=bool(meta.get("direct_ok", False)),
             )
             self._store.register(item, headers)
             audios.append(item)
@@ -1362,7 +1447,8 @@ class SnifferEngine:
             images.append(item)
 
         for idx, (meta, headers) in enumerate(raw_files, 1):
-            url_basename = unquote(Path(urlparse(meta["url"]).path).name)
+            is_magnet = meta.get("source") == "magnet"
+            url_basename = "" if is_magnet else unquote(Path(urlparse(meta["url"]).path).name)
             pref = meta.get("preferred_name") or (url_basename if "." in url_basename else None)
             item = MediaItem(
                 id=secrets.token_urlsafe(12),
@@ -1372,10 +1458,11 @@ class SnifferEngine:
                 ext=meta["ext"],
                 size=meta["size"],
                 source=meta["source"],
-                filename=_build_filename(
+                filename=(pref or "磁力链接") if is_magnet else _build_filename(
                     page_title, "file", meta["ext"], idx, preferred_name=pref
                 ),
-                label=meta["ext"].upper(),
+                label="磁力链接" if is_magnet else meta["ext"].upper(),
+                direct_ok=bool(meta.get("direct_ok", False)),
             )
             self._store.register(item, headers)
             files.append(item)
@@ -1402,7 +1489,7 @@ class SnifferEngine:
         to_probe: list[tuple[dict[str, Any], dict[str, str]]] = []
 
         for pair in candidates:
-            if pair[0]["source"] == "network":
+            if pair[0]["source"] in {"network", "magnet"}:
                 confirmed.append(pair)
             else:
                 to_probe.append(pair)
@@ -1487,3 +1574,57 @@ class SnifferEngine:
             if item is not None:
                 confirmed.append(item)
         return confirmed
+
+    async def _probe_direct_ok(
+        self,
+        items: list[tuple[dict[str, Any], dict[str, str]]],
+        *,
+        ua: str,
+    ) -> None:
+        """Check whether candidate URLs succeed without Referer/Cookie so phone can download directly."""
+        targets = [
+            meta
+            for meta, _ in items
+            if meta.get("source") != "magnet" and not meta.get("is_hls")
+        ][:12]
+        if not targets:
+            return
+
+        timeout = httpx.Timeout(connect=2.0, read=2.5, write=2.0, pool=2.0)
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, verify=False
+        ) as client:
+            async def check_one(meta: dict[str, Any]) -> None:
+                current_url = meta["url"]
+                try:
+                    for _ in range(3):
+                        await validate_public_url(
+                            current_url, allow_private=self._settings.allow_private_urls
+                        )
+                        req = client.build_request(
+                            "GET",
+                            current_url,
+                            headers={"User-Agent": ua, "Range": "bytes=0-0"},
+                        )
+                        resp = await client.send(req, stream=True)
+                        if resp.status_code in {301, 302, 303, 307, 308}:
+                            loc = resp.headers.get("location")
+                            await resp.aclose()
+                            if not loc:
+                                return
+                            current_url = urljoin(current_url, loc)
+                            continue
+                        try:
+                            ct = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                            if resp.status_code in {200, 206} and not any(
+                                ct.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES
+                            ):
+                                meta["direct_ok"] = True
+                            return
+                        finally:
+                            await resp.aclose()
+                except Exception:
+                    return
+
+            await asyncio.gather(*(check_one(m) for m in targets))
+

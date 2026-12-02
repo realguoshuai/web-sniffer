@@ -12,9 +12,10 @@ from urllib.parse import quote, urljoin
 
 import httpx
 from fastapi import HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from backend.config import Settings
+from backend.novel_engine import decode_text_bytes
 from backend.security import SSRFBlockedError, validate_public_url
 from backend.sniffer import StoredMedia
 
@@ -99,7 +100,11 @@ class MediaService:
         *,
         range_header: str | None = None,
         download: bool = False,
-    ) -> StreamingResponse | FileResponse:
+        utf8: bool = False,
+    ) -> StreamingResponse | FileResponse | Response:
+        if stored.item.source == "magnet":
+            raise HTTPException(status_code=400, detail="磁力链接请直接复制使用")
+
         if stored.item.local_path:
             local_file = Path(stored.item.local_path)
             if not local_file.exists():
@@ -120,6 +125,33 @@ class MediaService:
             return FileResponse(
                 path=mp4_path,
                 media_type="video/mp4",
+                headers={
+                    "Content-Disposition": build_content_disposition(
+                        stored.item.filename, attachment=download
+                    ),
+                    "Cache-Control": "private, max-age=600",
+                },
+            )
+
+        if utf8 and stored.item.ext.lower() == "txt":
+            try:
+                upstream = await self._send_safe_request(
+                    stored.item.url, dict(stored.headers), stream=False
+                )
+            except SSRFBlockedError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except httpx.HTTPError as exc:
+                raise HTTPException(status_code=502, detail=f"拉取源文本失败: {exc}") from exc
+            if upstream.status_code >= 400:
+                raise HTTPException(
+                    status_code=502, detail=f"源站拒绝访问 (HTTP {upstream.status_code})"
+                )
+            if len(upstream.content) > 30 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="TXT 文件超过 30MB，请直接下载原文件")
+            utf8_bytes = decode_text_bytes(upstream.content).encode("utf-8")
+            return Response(
+                content=utf8_bytes,
+                media_type="text/plain; charset=utf-8",
                 headers={
                     "Content-Disposition": build_content_disposition(
                         stored.item.filename, attachment=download

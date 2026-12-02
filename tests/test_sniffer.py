@@ -24,6 +24,9 @@ FAKE_MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x11" * 8192
 FAKE_MP3 = b"ID3\x03\x00\x00\x00\x00\x00\x00" + (b"\xff\xfb\x90\x00" * 1500)
 FAKE_PDF = b"%PDF-1.7\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n" + (b" " * 1024)
 FAKE_ZIP = b"PK\x03\x04" + (b"\x00" * 2048)
+FAKE_TORRENT = b"d8:announce25:http://tracker.test/ann4:infod4:name4:teste" + (b" " * 256)
+FAKE_GBK_TXT = "第一章 江湖初现\r\n风起云涌，少年仗剑行天下。\r\n".encode("gb18030")
+SAMPLE_MAGNET = "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=DemoPack"
 SAMPLE_M3U8 = (
     "#EXTM3U\n"
     "#EXT-X-VERSION:3\n"
@@ -47,6 +50,9 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
                 '<img src="/media/pixel.png" width="1" height="1" />'
                 '<a href="/files/report.pdf">年度报告 PDF</a>'
                 '<a href="/files/bundle.zip">素材压缩包</a>'
+                '<a href="/files/gbk_book.txt">GBK老小说.txt</a>'
+                '<a href="/files/demo.torrent">种子文件</a>'
+                f'<a href="{SAMPLE_MAGNET}">磁力资源</a>'
                 '<iframe src="/embed"></iframe>'
                 "<script>fetch('/media/master.m3u8');</script>"
                 "</body></html>"
@@ -136,6 +142,63 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(FAKE_ZIP)))
             self.end_headers()
             self.wfile.write(FAKE_ZIP)
+            return
+
+        if self.path == "/files/gbk_book.txt":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(FAKE_GBK_TXT)))
+            self.end_headers()
+            self.wfile.write(FAKE_GBK_TXT)
+            return
+
+        if self.path == "/files/demo.torrent":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-bittorrent")
+            self.send_header("Content-Length", str(len(FAKE_TORRENT)))
+            self.end_headers()
+            self.wfile.write(FAKE_TORRENT)
+            return
+
+        if self.path == "/novel/":
+            # Legacy GBK novel TOC with a top reversed "最新章节" block before chronological chapters.
+            gbk_html = (
+                "<!doctype html><html><head><meta charset='gbk'>"
+                "<title>雪中测试行_最新章节_笔趣阁</title></head><body>"
+                "<h1>雪中测试行</h1>"
+                '<div class="latest">'
+                '<a href="/novel/ch3.html">第三章 终局</a>'
+                '<a href="/novel/ch2.html">第二章 问剑</a>'
+                "</div>"
+                '<div class="list">'
+                '<a href="/novel/ch1.html">第一章 初入江湖</a>'
+                '<a href="/novel/ch2.html">第二章 问剑</a>'
+                '<a href="/novel/ch3.html">第三章 终局</a>'
+                "</div></body></html>"
+            ).encode("gb18030")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=gbk")
+            self.send_header("Content-Length", str(len(gbk_html)))
+            self.end_headers()
+            self.wfile.write(gbk_html)
+            return
+
+        if self.path in {"/novel/ch1.html", "/novel/ch2.html", "/novel/ch3.html"}:
+            num = self.path[-6]
+            ch_html = (
+                f"<!doctype html><html><head><meta charset='gbk'><title>第{num}章</title></head><body>"
+                f"<h1>第{num}章 正文标题</h1>"
+                '<div id="content">'
+                f"<p>这是第{num}章的第一段正文内容，用来测试中文GBK编码自动清洗与打包导出。</p>"
+                f"<p>这是第{num}章的第二段精彩剧情，确保段落完整无乱码并且没有丢失任何文字。</p>"
+                "<p>请记住本书首发域名：www.fake-ad.test</p>"
+                "</div></body></html>"
+            ).encode("gb18030")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=gbk")
+            self.send_header("Content-Length", str(len(ch_html)))
+            self.end_headers()
+            self.wfile.write(ch_html)
             return
 
         if self.path == "/media/master.m3u8":
@@ -326,11 +389,25 @@ def test_end_to_end_sniff_video_audio_files_and_zip(
         assert mp3_resp.status_code == 200
         assert mp3_resp.content == FAKE_MP3
 
-        # PDF & ZIP files sniffed & downloadable.
+        # PDF, ZIP, GBK TXT, Torrent, Magnet sniffed & direct_ok accuracy checked.
         pdf_url = f"{mock_site_url}files/report.pdf"
         zip_url = f"{mock_site_url}files/bundle.zip"
+        txt_url = f"{mock_site_url}files/gbk_book.txt"
+        tor_url = f"{mock_site_url}files/demo.torrent"
         assert pdf_url in file_urls
         assert zip_url in file_urls
+        assert txt_url in file_urls
+        assert tor_url in file_urls
+        assert SAMPLE_MAGNET in file_urls
+        assert file_urls[SAMPLE_MAGNET]["ext"] == "magnet"
+        assert file_urls[pdf_url]["direct_ok"] is True
+        assert video_urls[mp4_url]["direct_ok"] is False  # Referer-protected MP4 cannot direct-download
+
+        # GBK TXT auto-transcoded to UTF-8 when ?utf8=1.
+        utf8_txt = client.get(f"/api/media/{file_urls[txt_url]['id']}?utf8=1")
+        assert utf8_txt.status_code == 200
+        assert "江湖初现" in utf8_txt.content.decode("utf-8")
+
         assert file_urls[zip_url]["filename"] == "assets_pack.zip"
         pdf_resp = client.get(f"/api/media/{file_urls[pdf_url]['id']}")
         assert pdf_resp.status_code == 200
@@ -416,3 +493,68 @@ def test_script_extracted_dead_and_fake_videos_filtered(
         assert f"{mock_site_url}media/not_a_video.mp4" not in urls
         assert urls == [f"{mock_site_url}media/demo.mp4"]
         assert videos[0]["size"] == len(FAKE_MP4)
+
+
+def test_novel_gbk_directory_crawl_txt_and_epub(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    import time
+
+    cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin123"}).status_code == 200
+
+        insp = client.post("/api/novel/inspect", json={"url": f"{mock_site_url}novel/"})
+        assert insp.status_code == 200, insp.text
+        data = insp.json()
+        assert data["mode"] == "book"
+        assert data["title"] == "雪中测试行"
+        assert data["chapter_count"] == 3
+        # Verify chronological ordering (Chapter 1 first despite reversed "最新章节" block at top).
+        assert [c["title"] for c in data["chapters"]] == [
+            "第一章 初入江湖",
+            "第二章 问剑",
+            "第三章 终局",
+        ]
+
+        novel_id = data["novel_id"]
+
+        # Export UTF-8 TXT.
+        txt_job = client.post(
+            "/api/novel/jobs",
+            json={"novel_id": novel_id, "start_index": 1, "end_index": 3, "format": "txt"},
+        ).json()
+        for _ in range(30):
+            dl = client.get(f"/api/jobs/{txt_job['id']}/file?download=1")
+            if dl.status_code == 200:
+                break
+            time.sleep(0.1)
+        assert dl.status_code == 200
+        text = dl.content.decode("utf-8")
+        assert "雪中测试行" in text
+        assert "第1章的第一段正文内容" in text
+        assert "第3章的第二段精彩剧情" in text
+        assert "fake-ad.test" not in text
+
+        # Export Apple Books compliant EPUB 3.
+        epub_job = client.post(
+            "/api/novel/jobs",
+            json={"novel_id": novel_id, "start_index": 1, "end_index": 2, "format": "epub"},
+        ).json()
+        for _ in range(30):
+            edl = client.get(f"/api/jobs/{epub_job['id']}/file?download=1")
+            if edl.status_code == 200:
+                break
+            time.sleep(0.1)
+        assert edl.status_code == 200
+        with zipfile.ZipFile(BytesIO(edl.content)) as zf:
+            names = zf.namelist()
+            assert names[0] == "mimetype"
+            assert "META-INF/container.xml" in names
+            assert "OEBPS/content.opf" in names
+            assert "OEBPS/ch_0001.xhtml" in names
+            assert "OEBPS/ch_0002.xhtml" in names
+            assert "第1章的第一段正文内容" in zf.read("OEBPS/ch_0001.xhtml").decode("utf-8")
+

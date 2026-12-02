@@ -13,6 +13,7 @@ const state = {
   readyBatchFiles: null,
   // Map `${mediaId}:${jobKind}` -> finished job snapshot
   completedJobs: new Map(),
+  novelSession: null,
 };
 
 const els = {
@@ -25,6 +26,7 @@ const els = {
   clearBtn: document.getElementById("clear-btn"),
   pasteSniffBtn: document.getElementById("paste-sniff-btn"),
   sniffBtn: document.getElementById("sniff-btn"),
+  novelBtn: document.getElementById("novel-btn"),
   screenshotBtn: document.getElementById("screenshot-btn"),
   mobileModeToggle: document.getElementById("mobile-mode-toggle"),
   customCookieInput: document.getElementById("custom-cookie-input"),
@@ -67,6 +69,17 @@ const els = {
   modalBody: document.getElementById("modal-body"),
   modalFooter: document.getElementById("modal-footer"),
   modalClose: document.getElementById("modal-close"),
+  novelModal: document.getElementById("novel-modal"),
+  novelModalTitle: document.getElementById("novel-modal-title"),
+  novelModalClose: document.getElementById("novel-modal-close"),
+  novelSummary: document.getElementById("novel-summary"),
+  novelRangeRow: document.getElementById("novel-range-row"),
+  novelStartInput: document.getElementById("novel-start-input"),
+  novelEndInput: document.getElementById("novel-end-input"),
+  novelChapterPreview: document.getElementById("novel-chapter-preview"),
+  novelProgressBox: document.getElementById("novel-progress-box"),
+  novelExportTxtBtn: document.getElementById("novel-export-txt-btn"),
+  novelExportEpubBtn: document.getElementById("novel-export-epub-btn"),
   toast: document.getElementById("toast"),
 };
 
@@ -188,6 +201,7 @@ function syncClearButton() {
 function setBusy(busy, title = "正在深度嗅探网页资源...", sub = "自动分流大站解析、小众网页抓包与文件识别") {
   els.pasteSniffBtn.disabled = busy;
   els.sniffBtn.disabled = busy;
+  els.novelBtn.disabled = busy;
   els.screenshotBtn.disabled = busy;
   els.loadingTitle.textContent = title;
   els.loadingSub.textContent = sub;
@@ -450,6 +464,9 @@ function renderVideos(videos) {
     if (video.width && video.height) tags.push(`<span class="badge">${video.width}×${video.height}</span>`);
     if (video.duration) tags.push(`<span class="badge">${formatDuration(video.duration)}</span>`);
     if (video.size) tags.push(`<span class="badge">${formatBytes(video.size)}</span>`);
+    if (video.direct_ok && !video.requires_job) {
+      tags.push(`<span class="badge badge-direct">可直连·0流量</span>`);
+    }
 
     card.innerHTML = `
       <div class="media-name"></div>
@@ -460,7 +477,7 @@ function renderVideos(videos) {
       <div class="video-actions">
         <button class="btn btn-secondary btn-sm js-preview" type="button">预览</button>
         <button class="btn btn-primary btn-sm js-photos" type="button">存到相册</button>
-        <button class="btn btn-secondary btn-sm js-file" type="button">存到文件</button>
+        <button class="btn btn-secondary btn-sm js-file" type="button">${video.direct_ok && !video.requires_job ? "手机直下" : "存到文件"}</button>
         <button class="btn btn-ghost btn-sm js-mp3" type="button">提 MP3</button>
       </div>
     `;
@@ -480,9 +497,13 @@ function renderVideos(videos) {
     photosBtn.addEventListener("click", () =>
       handleSaveToPhotos(video, photosBtn, progressBox)
     );
-    fileBtn.addEventListener("click", () =>
-      handleSaveToFile(video, fileBtn, progressBox)
-    );
+    fileBtn.addEventListener("click", () => {
+      if (video.direct_ok && !video.requires_job) {
+        triggerDirectPhoneDownload(video.url, video.filename);
+      } else {
+        handleSaveToFile(video, fileBtn, progressBox);
+      }
+    });
     mp3Btn.addEventListener("click", () =>
       handleExtractMp3(video, mp3Btn, progressBox)
     );
@@ -694,6 +715,18 @@ function triggerNativeDownload(url, filename) {
   a.remove();
 }
 
+function triggerDirectPhoneDownload(url, filename) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noreferrer noopener";
+  if (filename) a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  showToast("已发起手机直连下载（不消耗服务器流量）");
+}
+
 async function handleSaveToFile(item, btn, progressBox = null) {
   btn.disabled = true;
   try {
@@ -792,26 +825,86 @@ function renderFiles(files) {
   for (const file of files) {
     const card = document.createElement("article");
     card.className = "media-card";
-    const isPreviewable = ["pdf", "txt", "csv", "md"].includes(file.ext.toLowerCase());
+    const extLower = (file.ext || "").toLowerCase();
+    const isMagnet = extLower === "magnet" || file.source === "magnet";
+    const isTxt = extLower === "txt";
+    const isPreviewable = ["pdf", "txt", "csv", "md"].includes(extLower);
     const isHuge = file.size && file.size > FILE_BANDWIDTH_WARN_BYTES;
 
     const tags = [
       `<span class="badge badge-accent">${(file.label || file.ext || "FILE").toUpperCase()}</span>`,
     ];
     if (file.size) tags.push(`<span class="badge">${formatBytes(file.size)}</span>`);
-    if (isHuge) tags.push(`<span class="badge badge-warn">大文件 · 注意云端流量</span>`);
+    if (file.direct_ok && !isMagnet) tags.push(`<span class="badge badge-direct">可直连·0流量</span>`);
+    if (isHuge && !file.direct_ok) tags.push(`<span class="badge badge-warn">大文件 · 注意云端流量</span>`);
+
+    let actionsHtml = "";
+    if (isMagnet) {
+      actionsHtml = `
+        <button class="btn btn-primary btn-sm js-file-copy" type="button">复制磁力链接</button>
+        <a class="btn btn-secondary btn-sm" href="${file.url}" style="text-decoration:none">唤起下载器</a>
+      `;
+    } else if (isTxt) {
+      actionsHtml = `
+        <button class="btn btn-primary btn-sm js-file-utf8" type="button">转 UTF-8 存文件</button>
+        <button class="btn btn-secondary btn-sm js-file-direct-or-preview" type="button">${file.direct_ok ? "手机直下" : "在线阅读"}</button>
+      `;
+    } else if (file.direct_ok) {
+      actionsHtml = `
+        <button class="btn btn-primary btn-sm js-file-direct" type="button">手机直下 (0流量)</button>
+        <button class="btn btn-secondary btn-sm js-file-dl" type="button">${isPreviewable ? "在线阅读" : "代理存文件"}</button>
+      `;
+    } else {
+      actionsHtml = `
+        ${isPreviewable ? '<button class="btn btn-secondary btn-sm js-file-preview" type="button">在线阅读</button>' : '<button class="btn btn-secondary btn-sm js-file-copy" type="button">复制原链</button>'}
+        <button class="btn btn-primary btn-sm js-file-dl" type="button">存到文件</button>
+      `;
+    }
 
     card.innerHTML = `
       <div class="media-name"></div>
       <p class="media-source-url muted url-truncate"></p>
       <div class="media-tags">${tags.join("")}</div>
-      <div class="pair-actions">
-        ${isPreviewable ? '<button class="btn btn-secondary btn-sm js-file-preview" type="button">在线阅读</button>' : '<button class="btn btn-secondary btn-sm js-file-copy" type="button">复制原链</button>'}
-        <button class="btn btn-primary btn-sm js-file-dl" type="button">存到文件</button>
-      </div>
+      <div class="pair-actions">${actionsHtml}</div>
     `;
     card.querySelector(".media-name").textContent = file.filename;
     card.querySelector(".media-source-url").textContent = file.url;
+
+    const copyBtn = card.querySelector(".js-file-copy");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(file.url);
+          showToast(isMagnet ? "已复制磁力链接，可粘到网盘或离线工具" : "已复制文件直链");
+        } catch {
+          showToast("复制失败，请手动长按上方链接");
+        }
+      });
+    }
+
+    const utf8Btn = card.querySelector(".js-file-utf8");
+    if (utf8Btn) {
+      utf8Btn.addEventListener("click", () => {
+        triggerNativeDownload(`/api/media/${file.id}?download=1&utf8=1`, file.filename);
+        showToast("已自动转 UTF-8 编码下载，iPhone 打开不乱码");
+      });
+    }
+
+    const txtSecondBtn = card.querySelector(".js-file-direct-or-preview");
+    if (txtSecondBtn) {
+      txtSecondBtn.addEventListener("click", () => {
+        if (file.direct_ok) {
+          triggerDirectPhoneDownload(file.url, file.filename);
+        } else {
+          window.open(`/api/media/${file.id}?utf8=1`, "_blank", "noopener");
+        }
+      });
+    }
+
+    const directBtn = card.querySelector(".js-file-direct");
+    if (directBtn) {
+      directBtn.addEventListener("click", () => triggerDirectPhoneDownload(file.url, file.filename));
+    }
 
     const previewBtn = card.querySelector(".js-file-preview");
     if (previewBtn) {
@@ -819,20 +912,17 @@ function renderFiles(files) {
         window.open(`/api/media/${file.id}`, "_blank", "noopener");
       });
     }
-    const copyBtn = card.querySelector(".js-file-copy");
-    if (copyBtn) {
-      copyBtn.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(file.url);
-          showToast("已复制文件直链");
-        } catch {
-          showToast("复制失败，请手动长按上方链接");
+
+    const dlBtn = card.querySelector(".js-file-dl");
+    if (dlBtn) {
+      dlBtn.addEventListener("click", (e) => {
+        if (file.direct_ok && isPreviewable) {
+          window.open(`/api/media/${file.id}`, "_blank", "noopener");
+        } else {
+          handleSaveToFile(file, e.currentTarget);
         }
       });
     }
-    card.querySelector(".js-file-dl").addEventListener("click", (e) => {
-      handleSaveToFile(file, e.currentTarget);
-    });
 
     els.filesList.appendChild(card);
   }
@@ -852,7 +942,7 @@ function renderImages() {
     const dimText = img.width && img.height ? `${img.width}×${img.height}` : img.ext.toUpperCase();
     card.innerHTML = `
       <div class="img-thumb-wrap">
-        <img loading="lazy" alt="" />
+        <img loading="lazy" referrerpolicy="no-referrer" alt="" />
         <button class="img-select-btn" type="button" aria-label="选择">${selected ? "✓" : ""}</button>
         <span class="img-dim-badge">${dimText}</span>
       </div>
@@ -863,7 +953,22 @@ function renderImages() {
     `;
 
     const thumb = card.querySelector("img");
-    thumb.src = `/api/media/${img.id}`;
+    const proxyUrl = `/api/media/${img.id}`;
+    // Load directly from HTTPS origin first (0 server bandwidth!); fall back to server proxy on hotlink block.
+    if (img.source !== "screenshot" && /^https:\/\//i.test(img.url)) {
+      thumb.addEventListener(
+        "error",
+        () => {
+          if (thumb.src !== new URL(proxyUrl, location.origin).href) {
+            thumb.src = proxyUrl;
+          }
+        },
+        { once: true }
+      );
+      thumb.src = img.url;
+    } else {
+      thumb.src = proxyUrl;
+    }
     thumb.addEventListener("click", () => openImageModal(img));
 
     const selectBtn = card.querySelector(".img-select-btn");
@@ -1039,6 +1144,151 @@ function closeModal() {
   els.modalBody.innerHTML = "";
 }
 
+async function runNovelInspect() {
+  const url = extractFirstUrl(els.urlInput.value);
+  if (!url || !/^https?:\/\//i.test(url)) {
+    showToast("请先输入小说目录页或单章网页链接");
+    return;
+  }
+  els.urlInput.value = url;
+  syncClearButton();
+  setBusy(true, "正在解析小说目录与编码...", "自动识别 GBK / UTF-8 编码与章节列表");
+  try {
+    const cookie = els.customCookieInput.value.trim();
+    const info = await apiJson("/api/novel/inspect", {
+      method: "POST",
+      body: JSON.stringify({ url, custom_cookie: cookie || null }),
+    });
+    state.novelSession = info;
+    openNovelModal(info);
+  } catch (err) {
+    showToast(err.message || "小说目录解析失败", 3600);
+  } finally {
+    setBusy(false);
+  }
+}
+
+function openNovelModal(info) {
+  els.novelModalTitle.textContent = info.title || "小说抓取打包";
+  els.novelProgressBox.classList.add("hidden");
+  els.novelProgressBox.innerHTML = "";
+
+  const total = info.chapter_count || 1;
+  const maxBatch = info.max_chapters || 500;
+  els.novelStartInput.min = "1";
+  els.novelStartInput.max = String(total);
+  els.novelStartInput.value = "1";
+  els.novelEndInput.min = "1";
+  els.novelEndInput.max = String(total);
+  els.novelEndInput.value = String(Math.min(total, maxBatch));
+
+  if (info.mode === "book" && total > 1) {
+    els.novelSummary.textContent = `已识别连载目录 · 共 ${total} 章（单次最多打包 ${maxBatch} 章）`;
+    els.novelRangeRow.classList.remove("hidden");
+    const first = info.chapters.slice(0, 3).map((c) => `${c.index}. ${c.title}`);
+    const tail = total > 4 ? ["...", `${total}. ${info.chapters[total - 1].title}`] : [];
+    els.novelChapterPreview.textContent = [...first, ...tail].join("\n");
+  } else {
+    els.novelSummary.textContent = "已识别为单章 / 文章模式（将提取纯净正文）";
+    els.novelRangeRow.classList.add("hidden");
+    els.novelChapterPreview.textContent = info.preview_text || "点击下方按钮导出纯净 UTF-8 TXT 或 EPUB 图书";
+  }
+
+  els.novelModal.classList.remove("hidden");
+}
+
+function closeNovelModal() {
+  els.novelModal.classList.add("hidden");
+}
+
+async function runNovelExport(format) {
+  const session = state.novelSession;
+  if (!session) return;
+  const start = Math.max(1, Number(els.novelStartInput.value || 1));
+  const end = Math.max(start, Number(els.novelEndInput.value || start));
+
+  els.novelExportTxtBtn.disabled = true;
+  els.novelExportEpubBtn.disabled = true;
+
+  try {
+    const job = await apiJson("/api/novel/jobs", {
+      method: "POST",
+      body: JSON.stringify({
+        novel_id: session.novel_id,
+        start_index: start,
+        end_index: end,
+        format,
+      }),
+    });
+
+    const finished = await new Promise((resolve, reject) => {
+      const box = els.novelProgressBox;
+      box.classList.remove("hidden");
+      box.innerHTML = `
+        <div class="job-progress-head">
+          <span class="js-job-msg">${job.message || "正在抓取章节..."}</span>
+          <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
+        </div>
+        <div class="job-progress-track">
+          <div class="job-progress-fill js-job-fill" style="width: 2%"></div>
+        </div>
+      `;
+      const msgEl = box.querySelector(".js-job-msg");
+      const fillEl = box.querySelector(".js-job-fill");
+      const cancelBtn = box.querySelector(".js-job-cancel");
+
+      const es = new EventSource(`/api/jobs/${job.id}/events`, { withCredentials: true });
+      let settled = false;
+
+      cancelBtn.addEventListener("click", async () => {
+        cancelBtn.disabled = true;
+        await fetch(`/api/jobs/${job.id}`, { method: "DELETE", credentials: "same-origin" });
+      });
+
+      es.onmessage = (ev) => {
+        let snap;
+        try {
+          snap = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        msgEl.textContent = snap.message || "处理中...";
+        if (typeof snap.progress === "number") {
+          fillEl.style.width = `${snap.progress}%`;
+        }
+        if (snap.status === "done" && !settled) {
+          settled = true;
+          es.close();
+          resolve(snap);
+        } else if (snap.status === "cancelled" && !settled) {
+          settled = true;
+          es.close();
+          reject(new Error("已取消小说抓取"));
+        } else if (snap.status === "error" && !settled) {
+          settled = true;
+          es.close();
+          reject(new Error(snap.error || "小说打包失败"));
+        }
+      };
+      es.onerror = () => {
+        if (!settled) {
+          settled = true;
+          es.close();
+          reject(new Error("进度连接中断，请重试"));
+        }
+      };
+    });
+
+    triggerNativeDownload(`${finished.download_url}?download=1`, finished.filename);
+    showToast(`${finished.filename} 已开始下载（EPUB 可在「文件」中直接导入 iPhone 图书）`, 4000);
+  } catch (err) {
+    showToast(err.message || "小说打包失败", 3600);
+  } finally {
+    els.novelExportTxtBtn.disabled = false;
+    els.novelExportEpubBtn.disabled = false;
+  }
+}
+
 // Wire Events
 els.authForm.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1099,7 +1349,15 @@ els.pasteSniffBtn.addEventListener("click", async () => {
 });
 
 els.sniffBtn.addEventListener("click", () => runSniff());
+els.novelBtn.addEventListener("click", () => runNovelInspect());
 els.screenshotBtn.addEventListener("click", () => runScreenshot());
+
+els.novelModalClose.addEventListener("click", closeNovelModal);
+els.novelModal.addEventListener("click", (e) => {
+  if (e.target === els.novelModal) closeNovelModal();
+});
+els.novelExportTxtBtn.addEventListener("click", () => runNovelExport("txt"));
+els.novelExportEpubBtn.addEventListener("click", () => runNovelExport("epub"));
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));

@@ -14,12 +14,19 @@ import yt_dlp
 
 from backend.config import Settings
 from backend.media_service import _format_ffmpeg_headers
+from backend.novel_engine import (
+    ChapterLink,
+    MAX_NOVEL_CHAPTERS,
+    build_epub_file,
+    build_txt_file,
+    crawl_novel_chapters,
+)
 from backend.security import validate_public_url
 from backend.sniffer import StoredMedia
 
 logger = logging.getLogger(__name__)
 
-VALID_JOB_KINDS = {"hls_mp4", "ytdlp_mp4", "extract_mp3"}
+VALID_JOB_KINDS = {"hls_mp4", "ytdlp_mp4", "extract_mp3", "novel_txt", "novel_epub"}
 
 
 class _JobCancelled(Exception):
@@ -149,6 +156,99 @@ class JobManager:
         self._jobs[job.id] = job
         job.task = asyncio.create_task(self._run_job(job, stored))
         return job
+
+    def create_novel_job(
+        self,
+        *,
+        book_title: str,
+        page_url: str,
+        chapters: list[ChapterLink],
+        export_format: str,
+        custom_cookie: str | None = None,
+    ) -> JobState:
+        self._prune()
+        if export_format not in {"txt", "epub"}:
+            raise ValueError("仅支持导出 txt 或 epub 格式")
+        if not chapters:
+            raise ValueError("章节列表为空")
+        if len(chapters) > MAX_NOVEL_CHAPTERS:
+            raise ValueError(f"单次最多打包 {MAX_NOVEL_CHAPTERS} 章，请缩小起止范围")
+
+        self._loop = asyncio.get_running_loop()
+        safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", book_title).strip("._ ")[:48] or "novel"
+        ext = "epub" if export_format == "epub" else "txt"
+        mime = "application/epub+zip" if ext == "epub" else "text/plain; charset=utf-8"
+
+        job = JobState(
+            id=secrets.token_urlsafe(10),
+            media_id=f"novel_{secrets.token_hex(4)}",
+            kind=f"novel_{ext}",
+            filename=f"{safe_name}.{ext}",
+            mime=mime,
+            status="running",
+            progress=0,
+            message=f"准备抓取 {len(chapters)} 章...",
+        )
+        self._jobs[job.id] = job
+        job.task = asyncio.create_task(
+            self._run_novel_job(job, book_title, page_url, chapters, ext, custom_cookie)
+        )
+        return job
+
+    async def _run_novel_job(
+        self,
+        job: JobState,
+        book_title: str,
+        page_url: str,
+        chapters: list[ChapterLink],
+        ext: str,
+        custom_cookie: str | None,
+    ) -> None:
+        try:
+            def on_progress(done: int, total: int, ch_title: str) -> None:
+                pct = min(94, max(1, int((done / max(total, 1)) * 94)))
+                job.progress = pct
+                short_title = ch_title[:20]
+                job.message = f"已抓 {done}/{total} 章 · {short_title}"
+                self._notify(job)
+
+            crawled = await crawl_novel_chapters(
+                chapters,
+                referer=page_url,
+                custom_cookie=custom_cookie,
+                allow_private=self._settings.allow_private_urls,
+                on_progress=on_progress,
+                is_cancelled=lambda: job.cancelled,
+            )
+            if job.cancelled:
+                raise _JobCancelled()
+
+            job.progress = 96
+            job.message = f"正在生成 {ext.upper()} 文件..."
+            self._notify(job)
+
+            out_path = self._settings.temp_dir / f"{job.id}.{ext}"
+            if ext == "epub":
+                await asyncio.to_thread(build_epub_file, book_title, crawled, out_path)
+            else:
+                await asyncio.to_thread(build_txt_file, book_title, crawled, out_path)
+
+            job.output_path = out_path
+            job.size = out_path.stat().st_size
+            job.progress = 100
+            job.status = "done"
+            job.message = f"打包完成 · 共 {len(crawled)} 章 ({_format_mb(job.size)})"
+            self._notify(job)
+        except (asyncio.CancelledError, _JobCancelled):
+            job.status = "cancelled"
+            job.message = "已取消抓取"
+            self._notify(job)
+        except Exception as exc:
+            logger.warning("Novel job %s failed: %s", job.id, exc)
+            job.status = "error"
+            job.error = str(exc)
+            job.message = f"失败：{exc}"
+            self._notify(job)
 
     async def cancel(self, job_id: str) -> bool:
         job = self._jobs.get(job_id)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
@@ -14,6 +16,7 @@ from pydantic import BaseModel, Field
 from backend.config import Settings, get_settings
 from backend.job_manager import JobManager
 from backend.media_service import MediaService, build_content_disposition
+from backend.novel_engine import MAX_NOVEL_CHAPTERS, NovelInspectResult, inspect_novel_url
 from backend.security import PinAuth, SSRFBlockedError
 from backend.sniffer import MediaStore, SnifferEngine
 
@@ -48,6 +51,18 @@ class JobCreateRequest(BaseModel):
     kind: str = Field(..., pattern="^(hls_mp4|ytdlp_mp4|extract_mp3)$")
 
 
+class NovelInspectRequest(BaseModel):
+    url: str = Field(..., min_length=4, max_length=4096)
+    custom_cookie: str | None = Field(default=None, max_length=8192)
+
+
+class NovelJobRequest(BaseModel):
+    novel_id: str = Field(..., min_length=4, max_length=64)
+    start_index: int = Field(default=1, ge=1)
+    end_index: int = Field(default=1, ge=1)
+    format: str = Field(default="txt", pattern="^(txt|epub)$")
+
+
 class ZipRequest(BaseModel):
     media_ids: list[str] = Field(..., min_length=1, max_length=50)
     archive_name: str = Field(default="images", max_length=64)
@@ -72,11 +87,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     sniffer = SnifferEngine(cfg, store)
     media_service = MediaService(cfg)
     job_manager = JobManager(cfg)
+    # novel_id -> (NovelInspectResult, custom_cookie, created_at)
+    novel_sessions: dict[str, tuple[NovelInspectResult, str | None, float]] = {}
+
+    def _prune_novels() -> None:
+        cutoff = time.time() - cfg.media_ttl_seconds
+        for nid in [k for k, v in novel_sessions.items() if v[2] < cutoff]:
+            novel_sessions.pop(nid, None)
 
     async def _periodic_cleanup() -> None:
         while True:
             await asyncio.sleep(300)
             store.prune()
+            _prune_novels()
             media_service.cleanup_temp_files()
 
     @asynccontextmanager
@@ -248,9 +271,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "filename": stored.item.filename,
         }
 
+    @app.post("/api/novel/inspect", dependencies=[Depends(require_auth)])
+    async def inspect_novel(payload: NovelInspectRequest) -> dict:
+        _prune_novels()
+        try:
+            clean_cookie = (payload.custom_cookie or "").strip() or None
+            result = await inspect_novel_url(
+                payload.url,
+                custom_cookie=clean_cookie,
+                allow_private=cfg.allow_private_urls,
+            )
+            novel_id = secrets.token_urlsafe(10)
+            novel_sessions[novel_id] = (result, clean_cookie, time.time())
+            data = result.to_dict()
+            data["novel_id"] = novel_id
+            data["max_chapters"] = MAX_NOVEL_CHAPTERS
+            return data
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Novel inspect failed for %s", payload.url)
+            raise HTTPException(status_code=500, detail=f"小说目录解析失败: {exc}") from exc
+
+    @app.post("/api/novel/jobs", dependencies=[Depends(require_auth)])
+    async def create_novel_job(payload: NovelJobRequest) -> dict:
+        _prune_novels()
+        session = novel_sessions.get(payload.novel_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="目录缓存已过期，请重新解析小说链接")
+        inspect_res, cookie, _ = session
+        total = len(inspect_res.chapters)
+        start = max(1, min(payload.start_index, total))
+        end = max(start, min(payload.end_index, total))
+        selected = inspect_res.chapters[start - 1 : end]
+        try:
+            job = job_manager.create_novel_job(
+                book_title=inspect_res.title,
+                page_url=inspect_res.page_url,
+                chapters=selected,
+                export_format=payload.format,
+                custom_cookie=cookie,
+            )
+            return job.snapshot()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/media/{media_id}", dependencies=[Depends(require_auth)])
     async def get_media(
-        media_id: str, request: Request, download: bool = False
+        media_id: str, request: Request, download: bool = False, utf8: bool = False
     ):
         stored = store.get(media_id)
         if not stored:
@@ -259,6 +327,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stored,
             range_header=request.headers.get("range"),
             download=download,
+            utf8=utf8,
         )
 
     @app.post("/api/zip", dependencies=[Depends(require_auth)])
