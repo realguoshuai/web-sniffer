@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import yt_dlp
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class YtDlpExtractedItem:
+    kind: str  # "video" | "audio" | "image"
+    url: str
+    page_url: str
+    mime: str
+    ext: str
+    label: str
+    ytdlp_format: str | None = None
+    size: int | None = None
+    width: int | None = None
+    height: int | None = None
+    duration: float | None = None
+    poster: str | None = None
+
+
+@dataclass
+class YtDlpResult:
+    extractor: str
+    title: str
+    page_url: str
+    videos: list[YtDlpExtractedItem] = field(default_factory=list)
+    audios: list[YtDlpExtractedItem] = field(default_factory=list)
+    images: list[YtDlpExtractedItem] = field(default_factory=list)
+
+
+def _extract_sync(url: str, custom_cookie: str | None = None) -> dict[str, Any] | None:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": 12,
+        "extractor_retries": 1,
+        # Only match dedicated platform extractors; leave generic web pages to Playwright.
+        "allowed_extractors": ["default", "-generic"],
+    }
+    if custom_cookie:
+        opts["http_headers"] = {"Cookie": custom_cookie}
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not info or not isinstance(info, dict):
+                return None
+            # Handle single-entry playlist wrappers cleanly.
+            if info.get("_type") == "playlist" and info.get("entries"):
+                entries = [e for e in info["entries"] if isinstance(e, dict)]
+                if not entries:
+                    return None
+                info = entries[0]
+            return info
+    except yt_dlp.utils.DownloadError:
+        return None
+    except Exception as exc:
+        logger.debug("yt-dlp probe skipped for %s: %s", url, exc)
+        return None
+
+
+def _pick_size(fmt: dict[str, Any]) -> int | None:
+    size = fmt.get("filesize") or fmt.get("filesize_approx")
+    return int(size) if isinstance(size, (int, float)) and size > 0 else None
+
+
+def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | None:
+    extractor = str(info.get("extractor_key") or info.get("extractor") or "").strip()
+    if not extractor or extractor.lower() == "generic":
+        return None
+
+    title = str(info.get("title") or "").strip()
+    webpage_url = str(info.get("webpage_url") or original_url).strip()
+    duration = info.get("duration")
+    dur_val = float(duration) if isinstance(duration, (int, float)) and duration > 0 else None
+    thumbnail = info.get("thumbnail") if isinstance(info.get("thumbnail"), str) else None
+
+    formats = info.get("formats") or []
+    videos: list[YtDlpExtractedItem] = []
+    audios: list[YtDlpExtractedItem] = []
+    images: list[YtDlpExtractedItem] = []
+
+    # Group video formats by height and keep the best representative for up to 5 quality tiers.
+    by_height: dict[int, dict[str, Any]] = {}
+    best_audio: dict[str, Any] | None = None
+
+    for fmt in formats:
+        if not isinstance(fmt, dict):
+            continue
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        height = fmt.get("height")
+        tbr = fmt.get("tbr") or fmt.get("abr") or 0
+
+        if vcodec != "none" and isinstance(height, int) and height >= 144:
+            prev = by_height.get(height)
+            prev_score = (1 if prev and prev.get("ext") == "mp4" else 0, prev.get("tbr") or 0) if prev else (-1, -1)
+            curr_score = (1 if fmt.get("ext") == "mp4" else 0, tbr)
+            if curr_score > prev_score:
+                by_height[height] = fmt
+        elif vcodec == "none" and acodec != "none":
+            if best_audio is None or (fmt.get("abr") or 0) > (best_audio.get("abr") or 0):
+                best_audio = fmt
+
+    # Deduplicate close heights into clean tiers (e.g. 2160, 1440, 1080, 720, 480, 360).
+    sorted_heights = sorted(by_height.keys(), reverse=True)
+    picked_heights: list[int] = []
+    for h in sorted_heights:
+        if not picked_heights or abs(picked_heights[-1] - h) >= 120:
+            picked_heights.append(h)
+        if len(picked_heights) >= 5:
+            break
+
+    audio_size = _pick_size(best_audio) if best_audio else None
+
+    for h in picked_heights:
+        fmt = by_height[h]
+        has_audio = (fmt.get("acodec") or "none") != "none"
+        direct_url = str(fmt.get("url") or webpage_url)
+        fmt_id = str(fmt.get("format_id") or "")
+        vid_size = _pick_size(fmt)
+        est_size = vid_size + (audio_size or 0) if (vid_size and not has_audio) else vid_size
+
+        # Progressive MP4 can be streamed directly; split DASH/HLS goes through yt-dlp job merger.
+        if has_audio and fmt.get("ext") == "mp4" and fmt.get("protocol") in {"http", "https"}:
+            ytdlp_selector = None
+        else:
+            ytdlp_selector = (
+                f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
+                f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/{fmt_id or 'best'}"
+            )
+
+        videos.append(
+            YtDlpExtractedItem(
+                kind="video",
+                url=direct_url if ytdlp_selector is None else webpage_url,
+                page_url=webpage_url,
+                mime="video/mp4",
+                ext="mp4",
+                label=f"{h}p · {extractor}",
+                ytdlp_format=ytdlp_selector,
+                size=est_size,
+                width=fmt.get("width") if isinstance(fmt.get("width"), int) else None,
+                height=h,
+                duration=dur_val,
+                poster=thumbnail,
+            )
+        )
+
+    # Fallback when extractor exposes a direct single video URL without structured `formats`.
+    if not videos and isinstance(info.get("url"), str):
+        direct = info["url"]
+        ext = str(info.get("ext") or "mp4").lower()
+        clean_ext = re.sub(r"[^a-z0-9]", "", ext) or "mp4"
+        videos.append(
+            YtDlpExtractedItem(
+                kind="video",
+                url=direct,
+                page_url=webpage_url,
+                mime=f"video/{clean_ext}",
+                ext=clean_ext,
+                label=f"原画 · {extractor}",
+                ytdlp_format="bestvideo+bestaudio/best" if clean_ext not in {"mp4", "webm"} else None,
+                size=_pick_size(info),
+                width=info.get("width") if isinstance(info.get("width"), int) else None,
+                height=info.get("height") if isinstance(info.get("height"), int) else None,
+                duration=dur_val,
+                poster=thumbnail,
+            )
+        )
+
+    if best_audio:
+        a_ext = str(best_audio.get("ext") or "m4a").lower()
+        audios.append(
+            YtDlpExtractedItem(
+                kind="audio",
+                url=webpage_url,
+                page_url=webpage_url,
+                mime=f"audio/{'mp4' if a_ext == 'm4a' else a_ext}",
+                ext="mp3",
+                label=f"纯音频 · {extractor}",
+                ytdlp_format="bestaudio/best",
+                size=_pick_size(best_audio),
+                duration=dur_val,
+            )
+        )
+
+    if thumbnail and thumbnail.startswith(("http://", "https://")):
+        images.append(
+            YtDlpExtractedItem(
+                kind="image",
+                url=thumbnail,
+                page_url=webpage_url,
+                mime="image/jpeg",
+                ext="jpg",
+                label=f"封面 · {extractor}",
+            )
+        )
+
+    if not videos and not audios:
+        return None
+
+    return YtDlpResult(
+        extractor=extractor,
+        title=title,
+        page_url=webpage_url,
+        videos=videos,
+        audios=audios,
+        images=images,
+    )
+
+
+async def probe_with_ytdlp(
+    url: str, *, custom_cookie: str | None = None, timeout_seconds: float = 15.0
+) -> YtDlpResult | None:
+    try:
+        info = await asyncio.wait_for(
+            asyncio.to_thread(_extract_sync, url, custom_cookie),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError:
+        return None
+    if not info:
+        return None
+    return _build_presets(info, url)

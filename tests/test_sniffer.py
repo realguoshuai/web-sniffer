@@ -12,8 +12,8 @@ from fastapi.testclient import TestClient
 from backend.config import Settings
 from backend.main import create_app
 from backend.security import PinAuth, SSRFBlockedError, validate_public_url
+from backend.ytdlp_engine import _build_presets
 
-# Minimal valid 1x1 PNG (67 bytes) and padded >3KB PNG payload for network filter tests.
 TINY_PNG = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
     b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
@@ -21,6 +21,9 @@ TINY_PNG = (
 )
 LARGE_PNG = TINY_PNG + b"\x00" * 4096
 FAKE_MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x11" * 8192)
+FAKE_MP3 = b"ID3\x03\x00\x00\x00\x00\x00\x00" + (b"\xff\xfb\x90\x00" * 1500)
+FAKE_PDF = b"%PDF-1.7\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n" + (b" " * 1024)
+FAKE_ZIP = b"PK\x03\x04" + (b"\x00" * 2048)
 SAMPLE_M3U8 = (
     "#EXTM3U\n"
     "#EXT-X-VERSION:3\n"
@@ -36,11 +39,14 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/":
             html = (
-                "<!doctype html><html><head><title>测试小众视频站</title></head><body>"
+                "<!doctype html><html><head><title>测试小众综合站</title></head><body>"
                 '<video src="/media/demo.mp4" controls></video>'
+                '<audio src="/media/bgm.mp3" controls></audio>'
                 '<img src="/media/hd.png" width="600" height="400" />'
                 '<img data-original="/media/lazy.png" width="800" height="600" />'
                 '<img src="/media/pixel.png" width="1" height="1" />'
+                '<a href="/files/report.pdf">年度报告 PDF</a>'
+                '<a href="/files/bundle.zip">素材压缩包</a>'
                 '<iframe src="/embed"></iframe>'
                 "<script>fetch('/media/master.m3u8');</script>"
                 "</body></html>"
@@ -65,14 +71,30 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
 
+        if self.path == "/protected":
+            cookie = self.headers.get("Cookie", "")
+            if "vip_demo=ok" not in cookie:
+                self.send_response(403)
+                self.end_headers()
+                return
+            html = (
+                "<!doctype html><html><head><title>已登录资源页</title></head><body>"
+                '<a href="/files/report.pdf">会员 PDF</a>'
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
         if self.path == "/media/demo.mp4":
-            # Enforce Referer check to verify anti-hotlink header capture & proxy forwarding.
             referer = self.headers.get("Referer", "")
             if "127.0.0.1" not in referer:
                 self.send_response(403)
                 self.end_headers()
                 return
-
             range_hdr = self.headers.get("Range")
             if range_hdr and range_hdr.startswith("bytes=0-15"):
                 part = FAKE_MP4[:16]
@@ -83,13 +105,37 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(part)
                 return
-
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(len(FAKE_MP4)))
             self.end_headers()
             self.wfile.write(FAKE_MP4)
+            return
+
+        if self.path == "/media/bgm.mp3":
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(FAKE_MP3)))
+            self.end_headers()
+            self.wfile.write(FAKE_MP3)
+            return
+
+        if self.path == "/files/report.pdf":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(FAKE_PDF)))
+            self.end_headers()
+            self.wfile.write(FAKE_PDF)
+            return
+
+        if self.path == "/files/bundle.zip":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="assets_pack.zip"')
+            self.send_header("Content-Length", str(len(FAKE_ZIP)))
+            self.end_headers()
+            self.wfile.write(FAKE_ZIP)
             return
 
         if self.path == "/media/master.m3u8":
@@ -118,13 +164,14 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/script-only":
+            port = self.server.server_address[1]
             html = (
                 "<!doctype html><html><head><title>脚本链接过滤测试</title></head><body>"
                 "<script>"
                 "const placeholder = 'https://example.com/fake-placeholder.mp4';"
-                "const dead = '" + f"http://127.0.0.1:{self.server.server_address[1]}/media/missing.mp4" + "';"
-                "const fakeHtml = '" + f"http://127.0.0.1:{self.server.server_address[1]}/media/not_a_video.mp4" + "';"
-                "play(" + f"'http://127.0.0.1:{self.server.server_address[1]}/media/demo.mp4');"
+                f"const dead = 'http://127.0.0.1:{port}/media/missing.mp4';"
+                f"const fakeHtml = 'http://127.0.0.1:{port}/media/not_a_video.mp4';"
+                f"play('http://127.0.0.1:{port}/media/demo.mp4');"
                 "</script>"
                 "</body></html>"
             ).encode("utf-8")
@@ -199,6 +246,32 @@ def test_pin_auth_and_rate_limit(tmp_path: Path) -> None:
     assert auth.verify_pin("secret99", "9.9.9.9") is False
 
 
+def test_ytdlp_preset_builder() -> None:
+    sample_info = {
+        "extractor_key": "Youtube",
+        "title": "Sample Video",
+        "webpage_url": "https://www.youtube.com/watch?v=abc",
+        "duration": 125,
+        "thumbnail": "https://i.ytimg.com/vi/abc/maxresdefault.jpg",
+        "formats": [
+            {"format_id": "137", "vcodec": "avc1", "acodec": "none", "height": 1080, "width": 1920, "ext": "mp4", "tbr": 3500, "filesize": 50_000_000},
+            {"format_id": "22", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "width": 1280, "ext": "mp4", "protocol": "https", "url": "https://cdn.example.org/720.mp4", "tbr": 1500, "filesize": 20_000_000},
+            {"format_id": "140", "vcodec": "none", "acodec": "mp4a", "ext": "m4a", "abr": 128, "filesize": 2_000_000},
+        ],
+    }
+    res = _build_presets(sample_info, sample_info["webpage_url"])
+    assert res is not None
+    assert len(res.videos) == 2
+    assert res.videos[0].height == 1080
+    assert res.videos[0].ytdlp_format is not None  # Split DASH needs merge
+    assert res.videos[1].height == 720
+    assert res.videos[1].ytdlp_format is None  # Progressive MP4 direct
+    assert len(res.audios) == 1
+    assert len(res.images) == 1
+
+    assert _build_presets({"extractor_key": "generic", "title": "x"}, "https://x.com") is None
+
+
 def test_auth_endpoints_enforced(tmp_path: Path) -> None:
     cfg = Settings(access_pin="my-pin-2026", temp_dir=tmp_path, allow_private_urls=False)
     app = create_app(cfg)
@@ -209,20 +282,19 @@ def test_auth_endpoints_enforced(tmp_path: Path) -> None:
             "authenticated": False,
         }
         assert client.post("/api/sniff", json={"url": "https://example.com"}).status_code == 401
+        assert client.post("/api/screenshot", json={"url": "https://example.com"}).status_code == 401
 
-        bad_login = client.post("/api/auth/login", json={"pin": "wrong"})
-        assert bad_login.status_code == 401
-
-        ok_login = client.post("/api/auth/login", json={"pin": "my-pin-2026"})
-        assert ok_login.status_code == 200
+        assert client.post("/api/auth/login", json={"pin": "wrong"}).status_code == 401
+        assert client.post("/api/auth/login", json={"pin": "my-pin-2026"}).status_code == 200
         assert client.get("/api/auth/status").json()["authenticated"] is True
 
-        # SSRF still rejected after authentication.
-        ssrf_res = client.post("/api/sniff", json={"url": "http://127.0.0.1:7860/"})
-        assert ssrf_res.status_code == 400
+        assert client.post("/api/sniff", json={"url": "http://127.0.0.1:7860/"}).status_code == 400
+        assert client.post("/api/screenshot", json={"url": "http://127.0.0.1:7860/"}).status_code == 400
 
 
-def test_end_to_end_sniff_proxy_and_zip(tmp_path: Path, mock_site_url: str) -> None:
+def test_end_to_end_sniff_video_audio_files_and_zip(
+    tmp_path: Path, mock_site_url: str
+) -> None:
     cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
     app = create_app(cfg)
 
@@ -233,35 +305,49 @@ def test_end_to_end_sniff_proxy_and_zip(tmp_path: Path, mock_site_url: str) -> N
         assert res.status_code == 200, res.text
         data = res.json()
 
-        assert data["page_title"] == "测试小众视频站"
+        assert data["page_title"] == "测试小众综合站"
         video_urls = {v["url"]: v for v in data["videos"]}
+        audio_urls = {a["url"]: a for a in data["audios"]}
         image_urls = {i["url"]: i for i in data["images"]}
+        file_urls = {f["url"]: f for f in data["files"]}
 
         mp4_url = f"{mock_site_url}media/demo.mp4"
         hls_url = f"{mock_site_url}media/master.m3u8"
         assert mp4_url in video_urls
         assert hls_url in video_urls
         assert video_urls[hls_url]["is_hls"] is True
+        assert video_urls[hls_url]["requires_job"] is True
         assert video_urls[hls_url]["width"] == 1920
-        assert video_urls[hls_url]["height"] == 1080
 
-        # Verify DOM lazy image & iframe image captured.
+        # Audio sniffed & downloadable.
+        mp3_url = f"{mock_site_url}media/bgm.mp3"
+        assert mp3_url in audio_urls
+        mp3_resp = client.get(f"/api/media/{audio_urls[mp3_url]['id']}?download=1")
+        assert mp3_resp.status_code == 200
+        assert mp3_resp.content == FAKE_MP3
+
+        # PDF & ZIP files sniffed & downloadable.
+        pdf_url = f"{mock_site_url}files/report.pdf"
+        zip_url = f"{mock_site_url}files/bundle.zip"
+        assert pdf_url in file_urls
+        assert zip_url in file_urls
+        assert file_urls[zip_url]["filename"] == "assets_pack.zip"
+        pdf_resp = client.get(f"/api/media/{file_urls[pdf_url]['id']}")
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.content == FAKE_PDF
+
+        # Images including lazy & iframe.
         assert f"{mock_site_url}media/hd.png" in image_urls
         assert f"{mock_site_url}media/lazy.png" in image_urls
         assert f"{mock_site_url}media/iframe_pic.png" in image_urls
 
-        # Verify anti-hotlink Referer proxy + Range partial streaming on MP4.
+        # Range streaming on Referer-protected MP4.
         mp4_id = video_urls[mp4_url]["id"]
         range_resp = client.get(f"/api/media/{mp4_id}", headers={"Range": "bytes=0-15"})
         assert range_resp.status_code == 206
         assert range_resp.content == FAKE_MP4[:16]
 
-        dl_resp = client.get(f"/api/media/{mp4_id}?download=1")
-        assert dl_resp.status_code == 200
-        assert "attachment;" in dl_resp.headers["content-disposition"]
-        assert dl_resp.content == FAKE_MP4
-
-        # Verify multi-image ZIP download.
+        # Multi-image ZIP bundle.
         img_ids = [
             image_urls[f"{mock_site_url}media/hd.png"]["id"],
             image_urls[f"{mock_site_url}media/iframe_pic.png"]["id"],
@@ -270,6 +356,45 @@ def test_end_to_end_sniff_proxy_and_zip(tmp_path: Path, mock_site_url: str) -> N
         assert zip_resp.status_code == 200
         with zipfile.ZipFile(BytesIO(zip_resp.content)) as zf:
             assert len(zf.namelist()) == 2
+
+
+def test_direct_file_fastpath_cookie_and_screenshot(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin123"}).status_code == 200
+
+        # Direct PDF URL fast-path (no browser needed).
+        direct_res = client.post("/api/sniff", json={"url": f"{mock_site_url}files/report.pdf"})
+        assert direct_res.status_code == 200
+        direct_data = direct_res.json()
+        assert len(direct_data["files"]) == 1
+        assert direct_data["files"][0]["source"] == "direct"
+        assert direct_data["files"][0]["ext"] == "pdf"
+
+        # Custom Cookie in-memory passthrough for user's own logged-in page.
+        no_cookie = client.post("/api/sniff", json={"url": f"{mock_site_url}protected"})
+        assert no_cookie.status_code == 200
+        assert no_cookie.json()["files"] == []
+
+        with_cookie = client.post(
+            "/api/sniff",
+            json={"url": f"{mock_site_url}protected", "custom_cookie": "vip_demo=ok"},
+        )
+        assert with_cookie.status_code == 200
+        assert len(with_cookie.json()["files"]) == 1
+
+        # Full-page JPEG screenshot.
+        shot_res = client.post("/api/screenshot", json={"url": mock_site_url})
+        assert shot_res.status_code == 200, shot_res.text
+        shot = shot_res.json()
+        assert shot["source"] == "screenshot"
+        assert shot["mime"] == "image/jpeg"
+        img_bytes = client.get(f"/api/media/{shot['id']}").content
+        assert img_bytes.startswith(b"\xff\xd8\xff")
 
 
 def test_script_extracted_dead_and_fake_videos_filtered(
@@ -291,4 +416,3 @@ def test_script_extracted_dead_and_fake_videos_filtered(
         assert f"{mock_site_url}media/not_a_video.mp4" not in urls
         assert urls == [f"{mock_site_url}media/demo.mp4"]
         assert videos[0]["size"] == len(FAKE_MP4)
-

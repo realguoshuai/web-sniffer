@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="SaveFlow" />
   <meta name="theme-color" content="#F2F4F8" />
-  <title>SaveFlow · 网页媒体嗅探</title>
+  <title>SaveFlow · 网页媒体与文件嗅探</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
@@ -42,7 +42,7 @@
         <img src="/icon.svg" alt="SaveFlow" class="brand-icon" />
         <div>
           <h1>SaveFlow</h1>
-          <span class="subtitle">网页视频与图片嗅探</span>
+          <span class="subtitle">视频 · 音频 · 图片 · 文档全能嗅探</span>
         </div>
       </div>
       <button id="logout-btn" class="icon-btn hidden" title="锁定退出" aria-label="锁定退出">🔒</button>
@@ -56,7 +56,7 @@
             id="url-input"
             type="url"
             inputmode="url"
-            placeholder="粘贴网页链接（支持含文字的分享文案）"
+            placeholder="粘贴网页链接、视频分享文案或文件直链 (PDF/ZIP)"
             autocomplete="off"
             autocorrect="off"
             autocapitalize="off"
@@ -74,13 +74,25 @@
           </button>
         </div>
 
-        <div class="options-row">
+        <div class="sub-cta-row">
           <label class="toggle-chip">
             <input id="mobile-mode-toggle" type="checkbox" />
             <span>模拟手机页面</span>
           </label>
-          <span class="hint-text">默认桌面模式，更易抓取小众站视频流</span>
+          <button id="screenshot-btn" class="btn btn-ghost btn-xs" type="button">
+            📸 整页长截图
+          </button>
         </div>
+
+        <details class="advanced-box">
+          <summary>高级：自定义 Cookie（访问自己已登录的站点）</summary>
+          <textarea
+            id="custom-cookie-input"
+            rows="2"
+            placeholder="粘贴目标站点的 Cookie 字符串（如 sessionid=xxx; token=yyy）。仅本次内存透传，绝不保存或记录日志。"
+            spellcheck="false"
+          ></textarea>
+        </details>
       </section>
 
       <!-- Loading State -->
@@ -88,7 +100,7 @@
         <div class="spinner"></div>
         <div class="loading-text">
           <strong id="loading-title">正在深度嗅探网页资源...</strong>
-          <p class="muted">正在加载页面、穿透嵌套播放器并捕获视频流，通常耗时 4–12 秒</p>
+          <p id="loading-sub" class="muted">自动分流大站解析、小众网页抓包与文件识别</p>
         </div>
       </section>
 
@@ -103,25 +115,39 @@
           <div id="result-warnings" class="warnings hidden"></div>
         </div>
 
-        <!-- Tabs -->
+        <!-- 4-Tab Bar -->
         <div class="tabs-bar">
           <button class="tab-btn active" data-tab="videos" type="button">
             视频 <span id="video-count" class="count-pill">0</span>
           </button>
+          <button class="tab-btn" data-tab="audios" type="button">
+            音频 <span id="audio-count" class="count-pill">0</span>
+          </button>
           <button class="tab-btn" data-tab="images" type="button">
             图片 <span id="image-count" class="count-pill">0</span>
           </button>
+          <button class="tab-btn" data-tab="files" type="button">
+            文件 <span id="file-count" class="count-pill">0</span>
+          </button>
         </div>
 
-        <!-- Videos List -->
+        <!-- Videos Pane -->
         <div id="videos-pane" class="tab-pane">
-          <div id="videos-list" class="video-list"></div>
+          <div id="videos-list" class="item-list"></div>
           <div id="videos-empty" class="empty-state hidden">
             未检测到可提取的视频资源（可尝试切换“模拟手机页面”后重新嗅探）
           </div>
         </div>
 
-        <!-- Images Grid -->
+        <!-- Audios Pane -->
+        <div id="audios-pane" class="tab-pane hidden">
+          <div id="audios-list" class="item-list"></div>
+          <div id="audios-empty" class="empty-state hidden">
+            未检测到独立音频流（若需提取视频声音，可在「视频」栏点击「提 MP3」）
+          </div>
+        </div>
+
+        <!-- Images Pane -->
         <div id="images-pane" class="tab-pane hidden">
           <div class="gallery-toolbar">
             <label class="toggle-chip">
@@ -136,6 +162,14 @@
           <div id="images-grid" class="image-grid"></div>
           <div id="images-empty" class="empty-state hidden">
             未检测到符合条件的图片
+          </div>
+        </div>
+
+        <!-- Files Pane -->
+        <div id="files-pane" class="tab-pane hidden">
+          <div id="files-list" class="item-list"></div>
+          <div id="files-empty" class="empty-state hidden">
+            未检测到 PDF、压缩包或可下载文档（也可直接粘贴文件直链秒识别）
           </div>
         </div>
       </section>

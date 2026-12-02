@@ -1,6 +1,7 @@
 const HISTORY_KEY = "saveflow_history_v1";
 const MIN_HD_DIMENSION = 150;
 const PHOTO_SHARE_WARN_BYTES = 200 * 1024 * 1024;
+const FILE_BANDWIDTH_WARN_BYTES = 200 * 1024 * 1024;
 const MAX_BATCH_SHARE_IMAGES = 20;
 
 const state = {
@@ -8,9 +9,10 @@ const state = {
   result: null,
   activeTab: "videos",
   selectedImageIds: new Set(),
-  // Cache File objects when iOS Web Share user gesture expires after long fetch/remux.
   readyShareFiles: new Map(),
   readyBatchFiles: null,
+  // Map `${mediaId}:${jobKind}` -> finished job snapshot
+  completedJobs: new Map(),
 };
 
 const els = {
@@ -23,22 +25,33 @@ const els = {
   clearBtn: document.getElementById("clear-btn"),
   pasteSniffBtn: document.getElementById("paste-sniff-btn"),
   sniffBtn: document.getElementById("sniff-btn"),
+  screenshotBtn: document.getElementById("screenshot-btn"),
   mobileModeToggle: document.getElementById("mobile-mode-toggle"),
+  customCookieInput: document.getElementById("custom-cookie-input"),
   loadingPanel: document.getElementById("loading-panel"),
   loadingTitle: document.getElementById("loading-title"),
+  loadingSub: document.getElementById("loading-sub"),
   resultPanel: document.getElementById("result-panel"),
   resultPageTitle: document.getElementById("result-page-title"),
   resultElapsed: document.getElementById("result-elapsed"),
   resultPageUrl: document.getElementById("result-page-url"),
   resultWarnings: document.getElementById("result-warnings"),
   videoCount: document.getElementById("video-count"),
+  audioCount: document.getElementById("audio-count"),
   imageCount: document.getElementById("image-count"),
+  fileCount: document.getElementById("file-count"),
   videosPane: document.getElementById("videos-pane"),
+  audiosPane: document.getElementById("audios-pane"),
   imagesPane: document.getElementById("images-pane"),
+  filesPane: document.getElementById("files-pane"),
   videosList: document.getElementById("videos-list"),
   videosEmpty: document.getElementById("videos-empty"),
+  audiosList: document.getElementById("audios-list"),
+  audiosEmpty: document.getElementById("audios-empty"),
   imagesGrid: document.getElementById("images-grid"),
   imagesEmpty: document.getElementById("images-empty"),
+  filesList: document.getElementById("files-list"),
+  filesEmpty: document.getElementById("files-empty"),
   filterSmallToggle: document.getElementById("filter-small-toggle"),
   selectAllBtn: document.getElementById("select-all-btn"),
   clearSelectBtn: document.getElementById("clear-select-btn"),
@@ -58,7 +71,7 @@ const els = {
 };
 
 let toastTimer = null;
-function showToast(message, durationMs = 2600) {
+function showToast(message, durationMs = 2800) {
   els.toast.textContent = message;
   els.toast.classList.remove("hidden");
   clearTimeout(toastTimer);
@@ -172,10 +185,22 @@ function syncClearButton() {
   els.clearBtn.classList.toggle("hidden", !els.urlInput.value.trim());
 }
 
-function setSniffBusy(busy) {
+function setBusy(busy, title = "正在深度嗅探网页资源...", sub = "自动分流大站解析、小众网页抓包与文件识别") {
   els.pasteSniffBtn.disabled = busy;
   els.sniffBtn.disabled = busy;
+  els.screenshotBtn.disabled = busy;
+  els.loadingTitle.textContent = title;
+  els.loadingSub.textContent = sub;
   els.loadingPanel.classList.toggle("hidden", !busy);
+}
+
+function getRequestPayload(url) {
+  const cookie = els.customCookieInput.value.trim();
+  return {
+    url,
+    mobile_mode: els.mobileModeToggle.checked,
+    custom_cookie: cookie || null,
+  };
 }
 
 async function runSniff(rawInput) {
@@ -188,34 +213,57 @@ async function runSniff(rawInput) {
   syncClearButton();
   state.selectedImageIds.clear();
   state.readyShareFiles.clear();
+  state.completedJobs.clear();
   state.readyBatchFiles = null;
   updateBatchBar();
 
-  setSniffBusy(true);
-  els.loadingTitle.textContent = "正在深度嗅探网页资源...";
+  setBusy(true);
   try {
     const result = await apiJson("/api/sniff", {
       method: "POST",
-      body: JSON.stringify({
-        url,
-        mobile_mode: els.mobileModeToggle.checked,
-      }),
+      body: JSON.stringify(getRequestPayload(url)),
     });
     state.result = result;
     saveHistory(result.page_url || url, result.page_title);
     renderResult();
-    if (result.videos.length > 0) {
-      switchTab("videos");
-    } else if (result.images.length > 0) {
-      switchTab("images");
-    } else {
-      switchTab("videos");
-    }
-    showToast(`完成：找到 ${result.videos.length} 个视频、${result.images.length} 张图片`);
+
+    if (result.videos.length > 0) switchTab("videos");
+    else if (result.audios.length > 0) switchTab("audios");
+    else if (result.files.length > 0) switchTab("files");
+    else if (result.images.length > 0) switchTab("images");
+    else switchTab("videos");
+
+    showToast(
+      `完成：视频 ${result.videos.length} · 音频 ${result.audios.length} · 图片 ${result.images.length} · 文件 ${result.files.length}`
+    );
   } catch (err) {
     showToast(err.message || "嗅探失败", 3600);
   } finally {
-    setSniffBusy(false);
+    setBusy(false);
+  }
+}
+
+async function runScreenshot() {
+  const url = extractFirstUrl(els.urlInput.value);
+  if (!url || !/^https?:\/\//i.test(url)) {
+    showToast("请先输入要截图的网页链接");
+    return;
+  }
+  els.urlInput.value = url;
+  syncClearButton();
+
+  setBusy(true, "正在生成整页高清长截图...", "加载页面图片并自动拼接整页内容，约需 4–10 秒");
+  try {
+    const shotItem = await apiJson("/api/screenshot", {
+      method: "POST",
+      body: JSON.stringify(getRequestPayload(url)),
+    });
+    openImageModal(shotItem);
+    showToast(`长截图已生成 (${shotItem.width}×${shotItem.height})`);
+  } catch (err) {
+    showToast(err.message || "长截图失败", 3600);
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -225,7 +273,9 @@ function switchTab(tab) {
     btn.classList.toggle("active", btn.dataset.tab === tab);
   });
   els.videosPane.classList.toggle("hidden", tab !== "videos");
+  els.audiosPane.classList.toggle("hidden", tab !== "audios");
   els.imagesPane.classList.toggle("hidden", tab !== "images");
+  els.filesPane.classList.toggle("hidden", tab !== "files");
   updateBatchBar();
 }
 
@@ -255,85 +305,212 @@ function renderResult() {
   }
 
   els.videoCount.textContent = String(res.videos.length);
+  els.audioCount.textContent = String(res.audios.length);
+  els.fileCount.textContent = String(res.files.length);
+
   renderVideos(res.videos);
+  renderAudios(res.audios);
   renderImages();
+  renderFiles(res.files);
+}
+
+/**
+ * Run a backend async media job (hls_mp4 / ytdlp_mp4 / extract_mp3) with live SSE progress bar & cancel.
+ */
+function runMediaJob(item, kind, progressHost) {
+  const cacheKey = `${item.id}:${kind}`;
+  const existing = state.completedJobs.get(cacheKey);
+  if (existing) {
+    return Promise.resolve(existing);
+  }
+
+  return new Promise(async (resolve, reject) => {
+    let job;
+    try {
+      job = await apiJson("/api/jobs", {
+        method: "POST",
+        body: JSON.stringify({ media_id: item.id, kind }),
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    if (job.status === "done") {
+      state.completedJobs.set(cacheKey, job);
+      resolve(job);
+      return;
+    }
+
+    progressHost.classList.remove("hidden");
+    progressHost.innerHTML = `
+      <div class="job-progress-head">
+        <span class="js-job-msg">${job.message || "处理中..."}</span>
+        <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
+      </div>
+      <div class="job-progress-track">
+        <div class="job-progress-fill indeterminate js-job-fill"></div>
+      </div>
+    `;
+
+    const msgEl = progressHost.querySelector(".js-job-msg");
+    const fillEl = progressHost.querySelector(".js-job-fill");
+    const cancelBtn = progressHost.querySelector(".js-job-cancel");
+
+    const es = new EventSource(`/api/jobs/${job.id}/events`, { withCredentials: true });
+    let settled = false;
+
+    const cleanup = (hideDelay = 0) => {
+      es.close();
+      if (hideDelay > 0) {
+        setTimeout(() => progressHost.classList.add("hidden"), hideDelay);
+      } else {
+        progressHost.classList.add("hidden");
+      }
+    };
+
+    cancelBtn.addEventListener("click", async () => {
+      cancelBtn.disabled = true;
+      await fetch(`/api/jobs/${job.id}`, { method: "DELETE", credentials: "same-origin" });
+    });
+
+    es.onmessage = (event) => {
+      let snap;
+      try {
+        snap = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      msgEl.textContent = snap.message || "处理中...";
+      if (typeof snap.progress === "number") {
+        fillEl.classList.remove("indeterminate");
+        fillEl.style.width = `${snap.progress}%`;
+      } else {
+        fillEl.classList.add("indeterminate");
+      }
+
+      if (snap.status === "done" && !settled) {
+        settled = true;
+        state.completedJobs.set(cacheKey, snap);
+        cleanup(900);
+        resolve(snap);
+      } else if (snap.status === "cancelled" && !settled) {
+        settled = true;
+        cleanup(0);
+        reject(new Error("已取消任务"));
+      } else if (snap.status === "error" && !settled) {
+        settled = true;
+        cleanup(0);
+        reject(new Error(snap.error || "媒体处理失败"));
+      }
+    };
+
+    es.onerror = () => {
+      if (!settled) {
+        settled = true;
+        cleanup(0);
+        reject(new Error("进度连接中断，请重试"));
+      }
+    };
+  });
+}
+
+function getJobKindForVideo(video) {
+  if (video.source === "ytdlp" && video.requires_job) return "ytdlp_mp4";
+  if (video.is_hls) return "hls_mp4";
+  return null;
 }
 
 function renderVideos(videos) {
   els.videosList.innerHTML = "";
   els.videosEmpty.classList.toggle("hidden", videos.length > 0);
 
-  const sourceLabels = { network: "网络抓包", dom: "页面节点", script: "脚本提取" };
+  const sourceLabels = {
+    network: "网络抓包",
+    dom: "页面节点",
+    script: "脚本提取",
+    ytdlp: "平台解析",
+    direct: "直链资源",
+  };
+
   for (const video of videos) {
     const card = document.createElement("article");
-    card.className = "video-card";
+    card.className = "media-card";
+
+    const primaryBadge = video.label
+      ? video.label
+      : video.is_hls
+      ? "HLS → MP4"
+      : video.ext.toUpperCase();
 
     const tags = [
-      `<span class="badge badge-accent">${video.is_hls ? "HLS → MP4" : video.ext.toUpperCase()}</span>`,
+      `<span class="badge badge-accent">${primaryBadge}</span>`,
       `<span class="badge">${sourceLabels[video.source] || video.source}</span>`,
     ];
-    if (video.width && video.height) {
-      tags.push(`<span class="badge">${video.width}×${video.height}</span>`);
-    }
-    if (video.duration) {
-      tags.push(`<span class="badge">${formatDuration(video.duration)}</span>`);
-    }
-    if (video.size) {
-      tags.push(`<span class="badge">${formatBytes(video.size)}</span>`);
-    }
+    if (video.width && video.height) tags.push(`<span class="badge">${video.width}×${video.height}</span>`);
+    if (video.duration) tags.push(`<span class="badge">${formatDuration(video.duration)}</span>`);
+    if (video.size) tags.push(`<span class="badge">${formatBytes(video.size)}</span>`);
 
     card.innerHTML = `
-      <div class="video-head">
-        <div class="video-name"></div>
-      </div>
-      <p class="video-source-url muted url-truncate"></p>
-      <div class="video-tags">${tags.join("")}</div>
+      <div class="media-name"></div>
+      <p class="media-source-url muted url-truncate"></p>
+      <div class="media-tags">${tags.join("")}</div>
+      <div class="job-progress-box hidden"></div>
       <div class="video-player-wrap hidden"></div>
       <div class="video-actions">
         <button class="btn btn-secondary btn-sm js-preview" type="button">预览</button>
         <button class="btn btn-primary btn-sm js-photos" type="button">存到相册</button>
         <button class="btn btn-secondary btn-sm js-file" type="button">存到文件</button>
+        <button class="btn btn-ghost btn-sm js-mp3" type="button">提 MP3</button>
       </div>
     `;
-    card.querySelector(".video-name").textContent = video.filename;
-    card.querySelector(".video-source-url").textContent = video.url;
+    card.querySelector(".media-name").textContent = video.filename;
+    card.querySelector(".media-source-url").textContent = video.url;
 
+    const progressBox = card.querySelector(".job-progress-box");
     const previewWrap = card.querySelector(".video-player-wrap");
     const previewBtn = card.querySelector(".js-preview");
     const photosBtn = card.querySelector(".js-photos");
     const fileBtn = card.querySelector(".js-file");
+    const mp3Btn = card.querySelector(".js-mp3");
 
-    previewBtn.addEventListener("click", () => handleVideoPreview(video, previewWrap, previewBtn));
-    photosBtn.addEventListener("click", () => handleSaveToPhotos(video, photosBtn));
-    fileBtn.addEventListener("click", () => handleSaveToFile(video, fileBtn));
+    previewBtn.addEventListener("click", () =>
+      handleVideoPreview(video, previewWrap, previewBtn, progressBox)
+    );
+    photosBtn.addEventListener("click", () =>
+      handleSaveToPhotos(video, photosBtn, progressBox)
+    );
+    fileBtn.addEventListener("click", () =>
+      handleSaveToFile(video, fileBtn, progressBox)
+    );
+    mp3Btn.addEventListener("click", () =>
+      handleExtractMp3(video, mp3Btn, progressBox)
+    );
 
     els.videosList.appendChild(card);
   }
 }
 
-async function ensureHlsPrepared(item, statusBtn) {
-  if (!item.is_hls) return;
-  const orig = statusBtn.textContent;
-  statusBtn.disabled = true;
-  statusBtn.textContent = "封装 MP4...";
-  try {
-    const info = await apiJson(`/api/hls/${item.id}/prepare`, { method: "POST" });
-    item.size = info.size || item.size;
-  } finally {
-    statusBtn.disabled = false;
-    statusBtn.textContent = orig;
+async function resolveVideoMediaUrl(video, progressBox) {
+  const jobKind = getJobKindForVideo(video);
+  if (!jobKind) {
+    return { url: `/api/media/${video.id}`, filename: video.filename, mime: video.mime };
   }
+  const job = await runMediaJob(video, jobKind, progressBox);
+  video.size = job.size || video.size;
+  return { url: job.download_url, filename: job.filename, mime: job.mime };
 }
 
-async function handleVideoPreview(video, wrap, btn) {
+async function handleVideoPreview(video, wrap, btn, progressBox) {
   if (!wrap.classList.contains("hidden")) {
     wrap.innerHTML = "";
     wrap.classList.add("hidden");
     btn.textContent = "预览";
     return;
   }
+  btn.disabled = true;
   try {
-    await ensureHlsPrepared(video, btn);
+    const resolved = await resolveVideoMediaUrl(video, progressBox);
     wrap.innerHTML = "";
     const statusBanner = document.createElement("div");
     statusBanner.className = "preview-status";
@@ -343,16 +520,13 @@ async function handleVideoPreview(video, wrap, btn) {
     player.controls = true;
     player.playsInline = true;
     player.preload = "metadata";
-    player.src = `/api/media/${video.id}`;
+    player.src = resolved.url;
 
-    player.addEventListener("loadedmetadata", () => {
-      statusBanner.classList.add("hidden");
-    });
-
+    player.addEventListener("loadedmetadata", () => statusBanner.classList.add("hidden"));
     player.addEventListener("error", async () => {
-      let reason = "视频编码暂不支持浏览器直接预览，可尝试点「存到文件」下载观看";
+      let reason = "视频编码暂不支持浏览器直接预览，可点「存到文件」下载观看";
       try {
-        const probe = await fetch(`/api/media/${video.id}`, {
+        const probe = await fetch(resolved.url, {
           credentials: "same-origin",
           headers: { Range: "bytes=0-0" },
         });
@@ -373,11 +547,29 @@ async function handleVideoPreview(video, wrap, btn) {
     btn.textContent = "收起";
   } catch (err) {
     showToast(err.message || "预览准备失败", 3500);
+  } finally {
+    btn.disabled = false;
   }
 }
 
-async function fetchMediaAsFile(item, onProgress) {
-  const res = await fetch(`/api/media/${item.id}`, { credentials: "same-origin" });
+async function handleExtractMp3(item, btn, progressBox) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "提取中...";
+  try {
+    const job = await runMediaJob(item, "extract_mp3", progressBox);
+    triggerNativeDownload(`${job.download_url}?download=1`, job.filename);
+    showToast(`MP3 提取完成 (${formatBytes(job.size)})，已开始下载到「文件」`);
+  } catch (err) {
+    showToast(err.message || "提取 MP3 失败", 3500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function fetchUrlAsFile(url, filename, fallbackMime, onProgress) {
+  const res = await fetch(url, { credentials: "same-origin" });
   if (res.status === 401) {
     showAuthLock();
     throw new Error("需要重新验证口令");
@@ -388,13 +580,11 @@ async function fetchMediaAsFile(item, onProgress) {
   }
 
   const total = Number(res.headers.get("content-length") || 0);
-  const contentType =
-    res.headers.get("content-type")?.split(";")[0].trim() ||
-    (item.kind === "video" ? "video/mp4" : item.mime);
+  const contentType = res.headers.get("content-type")?.split(";")[0].trim() || fallbackMime;
 
   if (!res.body || !total) {
     const blob = await res.blob();
-    return new File([blob], item.filename, { type: contentType });
+    return new File([blob], filename, { type: contentType });
   }
 
   const reader = res.body.getReader();
@@ -408,7 +598,7 @@ async function fetchMediaAsFile(item, onProgress) {
     if (onProgress) onProgress(Math.min(99, Math.round((loaded / total) * 100)));
   }
   const blob = new Blob(chunks, { type: contentType });
-  return new File([blob], item.filename, { type: contentType });
+  return new File([blob], filename, { type: contentType });
 }
 
 async function shareFilesToPhotos(files) {
@@ -418,15 +608,14 @@ async function shareFilesToPhotos(files) {
   await navigator.share({ files });
 }
 
-async function handleSaveToPhotos(item, btn) {
-  // If file was already fetched and cached after iOS gesture expiry, share immediately on fresh tap.
+async function handleSaveToPhotos(item, btn, progressBox = null) {
   const cachedFile = state.readyShareFiles.get(item.id);
   if (cachedFile) {
     try {
       await shareFilesToPhotos([cachedFile]);
       state.readyShareFiles.delete(item.id);
       btn.classList.remove("btn-success", "ready");
-      btn.textContent = "存到相册";
+      btn.textContent = item.kind === "image" ? "存相册" : "存到相册";
       showToast("已调起系统分享，选择「存储视频/存储图像」即可");
       return;
     } catch (err) {
@@ -443,12 +632,19 @@ async function handleSaveToPhotos(item, btn) {
   const origText = btn.textContent;
   btn.disabled = true;
   try {
-    if (item.is_hls) {
-      btn.textContent = "封装 MP4...";
-      await apiJson(`/api/hls/${item.id}/prepare`, { method: "POST" });
+    let mediaUrl = `/api/media/${item.id}`;
+    let filename = item.filename;
+    let mime = item.kind === "video" ? "video/mp4" : item.mime;
+
+    if (item.kind === "video" && progressBox) {
+      const resolved = await resolveVideoMediaUrl(item, progressBox);
+      mediaUrl = resolved.url;
+      filename = resolved.filename;
+      mime = resolved.mime;
     }
+
     btn.textContent = "拉取中...";
-    const file = await fetchMediaAsFile(item, (pct) => {
+    const file = await fetchUrlAsFile(mediaUrl, filename, mime, (pct) => {
       btn.textContent = `拉取 ${pct}%`;
     });
 
@@ -462,7 +658,6 @@ async function handleSaveToPhotos(item, btn) {
         return;
       }
       if (err.name === "NotAllowedError") {
-        // iOS gesture expired during network download: cache ready File for one instant tap.
         state.readyShareFiles.set(item.id, file);
         btn.classList.add("btn-success", "ready");
         btn.textContent = "已就绪·点此存相册";
@@ -474,7 +669,7 @@ async function handleSaveToPhotos(item, btn) {
           openImageModal(item);
           showToast("请长按大图选择「存储到照片」", 3500);
         } else {
-          triggerNativeDownload(`/api/media/${item.id}?download=1`, item.filename);
+          triggerNativeDownload(`${mediaUrl}?download=1`, filename);
           showToast("当前环境不支持直接存相册，已自动下载到「文件」", 3500);
         }
         btn.textContent = origText;
@@ -499,13 +694,147 @@ function triggerNativeDownload(url, filename) {
   a.remove();
 }
 
-async function handleSaveToFile(item, btn) {
+async function handleSaveToFile(item, btn, progressBox = null) {
+  btn.disabled = true;
   try {
-    await ensureHlsPrepared(item, btn);
-    triggerNativeDownload(`/api/media/${item.id}?download=1`, item.filename);
+    let dlUrl = `/api/media/${item.id}?download=1`;
+    let filename = item.filename;
+    if (item.kind === "video" && progressBox) {
+      const resolved = await resolveVideoMediaUrl(item, progressBox);
+      dlUrl = `${resolved.url}?download=1`;
+      filename = resolved.filename;
+    }
+    triggerNativeDownload(dlUrl, filename);
     showToast("已开始下载，请在浏览器下载项 /「文件」App 查看");
   } catch (err) {
     showToast(err.message || "下载准备失败", 3500);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderAudios(audios) {
+  els.audiosList.innerHTML = "";
+  els.audiosEmpty.classList.toggle("hidden", audios.length > 0);
+
+  for (const audio of audios) {
+    const card = document.createElement("article");
+    card.className = "media-card";
+
+    const tags = [
+      `<span class="badge badge-accent">${audio.label || audio.ext.toUpperCase()}</span>`,
+    ];
+    if (audio.duration) tags.push(`<span class="badge">${formatDuration(audio.duration)}</span>`);
+    if (audio.size) tags.push(`<span class="badge">${formatBytes(audio.size)}</span>`);
+
+    card.innerHTML = `
+      <div class="media-name"></div>
+      <p class="media-source-url muted url-truncate"></p>
+      <div class="media-tags">${tags.join("")}</div>
+      <div class="job-progress-box hidden"></div>
+      ${audio.requires_job ? "" : `<audio class="audio-player" controls preload="metadata" src="/api/media/${audio.id}"></audio>`}
+      <div class="pair-actions">
+        <button class="btn btn-primary btn-sm js-audio-file" type="button">
+          ${audio.requires_job ? "提取并存 MP3" : "存到文件"}
+        </button>
+        <button class="btn btn-secondary btn-sm js-audio-share" type="button">系统分享</button>
+      </div>
+    `;
+    card.querySelector(".media-name").textContent = audio.filename;
+    card.querySelector(".media-source-url").textContent = audio.url;
+
+    const progressBox = card.querySelector(".job-progress-box");
+    const fileBtn = card.querySelector(".js-audio-file");
+    const shareBtn = card.querySelector(".js-audio-share");
+
+    fileBtn.addEventListener("click", async () => {
+      if (audio.requires_job) {
+        await handleExtractMp3(audio, fileBtn, progressBox);
+      } else {
+        handleSaveToFile(audio, fileBtn);
+      }
+    });
+
+    shareBtn.addEventListener("click", async () => {
+      const orig = shareBtn.textContent;
+      shareBtn.disabled = true;
+      try {
+        let url = `/api/media/${audio.id}`;
+        let fname = audio.filename;
+        let mime = audio.mime || "audio/mpeg";
+        if (audio.requires_job) {
+          const job = await runMediaJob(audio, "extract_mp3", progressBox);
+          url = job.download_url;
+          fname = job.filename;
+          mime = job.mime;
+        }
+        shareBtn.textContent = "拉取中...";
+        const file = await fetchUrlAsFile(url, fname, mime);
+        await shareFilesToPhotos([file]);
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          showToast(err.message === "UNSUPPORTED_SHARE" ? "当前浏览器不支持分享文件，请点「存到文件」" : err.message, 3200);
+        }
+      } finally {
+        shareBtn.disabled = false;
+        shareBtn.textContent = orig;
+      }
+    });
+
+    els.audiosList.appendChild(card);
+  }
+}
+
+function renderFiles(files) {
+  els.filesList.innerHTML = "";
+  els.filesEmpty.classList.toggle("hidden", files.length > 0);
+
+  for (const file of files) {
+    const card = document.createElement("article");
+    card.className = "media-card";
+    const isPreviewable = ["pdf", "txt", "csv", "md"].includes(file.ext.toLowerCase());
+    const isHuge = file.size && file.size > FILE_BANDWIDTH_WARN_BYTES;
+
+    const tags = [
+      `<span class="badge badge-accent">${(file.label || file.ext || "FILE").toUpperCase()}</span>`,
+    ];
+    if (file.size) tags.push(`<span class="badge">${formatBytes(file.size)}</span>`);
+    if (isHuge) tags.push(`<span class="badge badge-warn">大文件 · 注意云端流量</span>`);
+
+    card.innerHTML = `
+      <div class="media-name"></div>
+      <p class="media-source-url muted url-truncate"></p>
+      <div class="media-tags">${tags.join("")}</div>
+      <div class="pair-actions">
+        ${isPreviewable ? '<button class="btn btn-secondary btn-sm js-file-preview" type="button">在线阅读</button>' : '<button class="btn btn-secondary btn-sm js-file-copy" type="button">复制原链</button>'}
+        <button class="btn btn-primary btn-sm js-file-dl" type="button">存到文件</button>
+      </div>
+    `;
+    card.querySelector(".media-name").textContent = file.filename;
+    card.querySelector(".media-source-url").textContent = file.url;
+
+    const previewBtn = card.querySelector(".js-file-preview");
+    if (previewBtn) {
+      previewBtn.addEventListener("click", () => {
+        window.open(`/api/media/${file.id}`, "_blank", "noopener");
+      });
+    }
+    const copyBtn = card.querySelector(".js-file-copy");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(file.url);
+          showToast("已复制文件直链");
+        } catch {
+          showToast("复制失败，请手动长按上方链接");
+        }
+      });
+    }
+    card.querySelector(".js-file-dl").addEventListener("click", (e) => {
+      handleSaveToFile(file, e.currentTarget);
+    });
+
+    els.filesList.appendChild(card);
   }
 }
 
@@ -610,7 +939,9 @@ async function handleBatchSavePhotos() {
     for (let i = 0; i < selected.length; i++) {
       els.batchPhotosBtn.textContent = `拉取 ${i + 1}/${selected.length}`;
       try {
-        files.push(await fetchMediaAsFile(selected[i]));
+        files.push(
+          await fetchUrlAsFile(`/api/media/${selected[i].id}`, selected[i].filename, selected[i].mime)
+        );
       } catch {
         // Skip individual failed images cleanly.
       }
@@ -768,6 +1099,7 @@ els.pasteSniffBtn.addEventListener("click", async () => {
 });
 
 els.sniffBtn.addEventListener("click", () => runSniff());
+els.screenshotBtn.addEventListener("click", () => runScreenshot());
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -796,14 +1128,14 @@ els.clearSelectBtn.addEventListener("click", () => {
 els.batchPhotosBtn.addEventListener("click", handleBatchSavePhotos);
 els.batchZipBtn.addEventListener("click", handleBatchZip);
 
-els.clearHistoryBtn.addEventListener("click", () => {
-  localStorage.removeItem(HISTORY_KEY);
-  renderHistory();
-});
-
 els.modalClose.addEventListener("click", closeModal);
 els.previewModal.addEventListener("click", (e) => {
   if (e.target === els.previewModal) closeModal();
+});
+
+els.clearHistoryBtn.addEventListener("click", () => {
+  localStorage.removeItem(HISTORY_KEY);
+  renderHistory();
 });
 
 // Boot

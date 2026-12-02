@@ -100,6 +100,21 @@ class MediaService:
         range_header: str | None = None,
         download: bool = False,
     ) -> StreamingResponse | FileResponse:
+        if stored.item.local_path:
+            local_file = Path(stored.item.local_path)
+            if not local_file.exists():
+                raise HTTPException(status_code=404, detail="临时文件已清理，请重新生成")
+            return FileResponse(
+                path=local_file,
+                media_type=stored.item.mime,
+                headers={
+                    "Content-Disposition": build_content_disposition(
+                        stored.item.filename, attachment=download
+                    ),
+                    "Cache-Control": "private, max-age=600",
+                },
+            )
+
         if stored.item.is_hls:
             mp4_path = await self.remux_hls_to_mp4(stored)
             return FileResponse(

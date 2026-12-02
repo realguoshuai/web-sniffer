@@ -7,11 +7,12 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.config import Settings, get_settings
+from backend.job_manager import JobManager
 from backend.media_service import MediaService, build_content_disposition
 from backend.security import PinAuth, SSRFBlockedError
 from backend.sniffer import MediaStore, SnifferEngine
@@ -33,6 +34,18 @@ class LoginRequest(BaseModel):
 class SniffRequest(BaseModel):
     url: str = Field(..., min_length=4, max_length=4096)
     mobile_mode: bool = False
+    custom_cookie: str | None = Field(default=None, max_length=8192)
+
+
+class ScreenshotRequest(BaseModel):
+    url: str = Field(..., min_length=4, max_length=4096)
+    mobile_mode: bool = False
+    custom_cookie: str | None = Field(default=None, max_length=8192)
+
+
+class JobCreateRequest(BaseModel):
+    media_id: str = Field(..., min_length=4, max_length=64)
+    kind: str = Field(..., pattern="^(hls_mp4|ytdlp_mp4|extract_mp3)$")
 
 
 class ZipRequest(BaseModel):
@@ -58,6 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store = MediaStore(ttl_seconds=cfg.media_ttl_seconds)
     sniffer = SnifferEngine(cfg, store)
     media_service = MediaService(cfg)
+    job_manager = JobManager(cfg)
 
     async def _periodic_cleanup() -> None:
         while True:
@@ -74,6 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             cleanup_task.cancel()
+            await job_manager.shutdown()
             await sniffer.shutdown()
             await media_service.close()
 
@@ -83,6 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.store = store
     app.state.sniffer = sniffer
     app.state.media_service = media_service
+    app.state.job_manager = job_manager
 
     def require_auth(request: Request) -> None:
         if not auth.enabled:
@@ -139,13 +155,78 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/sniff", dependencies=[Depends(require_auth)])
     async def sniff_url(payload: SniffRequest) -> dict:
         try:
-            result = await sniffer.sniff(payload.url, mobile_mode=payload.mobile_mode)
+            result = await sniffer.sniff(
+                payload.url,
+                mobile_mode=payload.mobile_mode,
+                custom_cookie=payload.custom_cookie,
+            )
             return result.to_dict()
         except SSRFBlockedError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             logger.exception("Sniff failed for %s", payload.url)
             raise HTTPException(status_code=500, detail=f"嗅探失败: {exc}") from exc
+
+    @app.post("/api/screenshot", dependencies=[Depends(require_auth)])
+    async def take_screenshot(payload: ScreenshotRequest) -> dict:
+        try:
+            item = await sniffer.capture_screenshot(
+                payload.url,
+                mobile_mode=payload.mobile_mode,
+                custom_cookie=payload.custom_cookie,
+            )
+            return item.to_dict()
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Screenshot failed for %s", payload.url)
+            raise HTTPException(status_code=500, detail=f"长截图失败: {exc}") from exc
+
+    @app.post("/api/jobs", dependencies=[Depends(require_auth)])
+    async def create_job(payload: JobCreateRequest) -> dict:
+        stored = store.get(payload.media_id)
+        if not stored:
+            raise HTTPException(status_code=404, detail="资源已过期，请重新嗅探该网页")
+        try:
+            job = job_manager.create_job(stored, payload.kind)
+            return job.snapshot()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/jobs/{job_id}/events", dependencies=[Depends(require_auth)])
+    async def job_events(job_id: str) -> StreamingResponse:
+        return StreamingResponse(
+            job_manager.subscribe_sse(job_id),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.delete("/api/jobs/{job_id}", dependencies=[Depends(require_auth)])
+    async def cancel_job(job_id: str) -> dict[str, bool]:
+        ok = await job_manager.cancel(job_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return {"cancelled": True}
+
+    @app.get("/api/jobs/{job_id}/file", dependencies=[Depends(require_auth)])
+    async def get_job_file(job_id: str, download: bool = False) -> FileResponse:
+        job = job_manager.get(job_id)
+        if not job or job.status != "done" or not job.output_path or not job.output_path.exists():
+            raise HTTPException(status_code=404, detail="任务文件尚未就绪或已过期")
+        return FileResponse(
+            path=job.output_path,
+            media_type=job.mime,
+            headers={
+                "Content-Disposition": build_content_disposition(
+                    job.filename, attachment=download
+                ),
+                "Cache-Control": "private, max-age=600",
+            },
+        )
 
     @app.post("/api/hls/{media_id}/prepare", dependencies=[Depends(require_auth)])
     async def prepare_hls(media_id: str) -> dict:

@@ -8,13 +8,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 from playwright.async_api import Browser, Playwright, Response, Route, async_playwright
 
 from backend.config import Settings
 from backend.security import SSRFBlockedError, validate_public_url
+from backend.ytdlp_engine import probe_with_ytdlp
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +37,34 @@ HLS_CONTENT_TYPES = (
     "audio/x-mpegurl",
 )
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v", ".ogv", ".flv"}
-SEGMENT_EXTENSIONS = {".ts", ".m4s", ".m4a", ".aac", ".vtt", ".srt", ".key"}
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac", ".wma"}
+SEGMENT_EXTENSIONS = {".ts", ".m4s", ".vtt", ".srt", ".key"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp"}
+FILE_EXTENSIONS = {
+    ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".epub", ".csv", ".txt", ".md", ".apk", ".dmg", ".exe", ".msi", ".iso",
+}
+FILE_MIME_PREFIXES = (
+    "application/pdf",
+    "application/zip",
+    "application/x-zip",
+    "application/x-rar",
+    "application/vnd.rar",
+    "application/x-7z-compressed",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-tar",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/epub+zip",
+    "application/msword",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.",
+    "application/octet-stream",
+    "application/vnd.android.package-archive",
+)
 IGNORED_IMAGE_MIME = ("svg", "x-icon", "vnd.microsoft.icon")
 
 FORWARD_HEADER_ALLOWLIST = ("referer", "origin", "user-agent", "cookie", "accept-language")
@@ -63,16 +90,20 @@ NON_MEDIA_MIME_PREFIXES = (
     "application/javascript",
     "text/javascript",
 )
-MAX_SCRIPT_PROBES = 10
+MAX_PROBES_PER_KIND = 10
+MAX_SCREENSHOT_HEIGHT = 16000
+
 CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)$")
 HLS_RESOLUTION_RE = re.compile(r"RESOLUTION=(\d+)x(\d+)")
 HLS_EXTINF_RE = re.compile(r"#EXTINF:([\d.]+)")
+CD_FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)")
+CD_FILENAME_RE = re.compile(r'filename\s*=\s*"?([^";\r\n]+)"?')
 
 
 @dataclass
 class MediaItem:
     id: str
-    kind: str  # "video" | "image"
+    kind: str  # "video" | "audio" | "image" | "file"
     url: str
     mime: str
     ext: str
@@ -82,8 +113,12 @@ class MediaItem:
     height: int | None = None
     duration: float | None = None
     poster: str | None = None
-    source: str = "network"  # "network" | "dom" | "script"
+    source: str = "network"  # "network" | "dom" | "script" | "ytdlp" | "direct" | "screenshot"
     filename: str = ""
+    label: str | None = None
+    ytdlp_format: str | None = None
+    page_url: str | None = None
+    local_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +128,7 @@ class MediaItem:
             "mime": self.mime,
             "ext": self.ext,
             "is_hls": self.is_hls,
+            "requires_job": bool(self.is_hls or self.ytdlp_format),
             "size": self.size,
             "width": self.width,
             "height": self.height,
@@ -100,6 +136,7 @@ class MediaItem:
             "poster": self.poster,
             "source": self.source,
             "filename": self.filename,
+            "label": self.label,
         }
 
 
@@ -116,7 +153,9 @@ class SniffResult:
     page_title: str
     elapsed_ms: int
     videos: list[MediaItem]
+    audios: list[MediaItem]
     images: list[MediaItem]
+    files: list[MediaItem]
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -125,7 +164,9 @@ class SniffResult:
             "page_title": self.page_title,
             "elapsed_ms": self.elapsed_ms,
             "videos": [v.to_dict() for v in self.videos],
+            "audios": [a.to_dict() for a in self.audios],
             "images": [i.to_dict() for i in self.images],
+            "files": [f.to_dict() for f in self.files],
             "warnings": self.warnings,
         }
 
@@ -153,32 +194,78 @@ class MediaStore:
         return self._entries.get(media_id)
 
 
+def _extract_cd_filename(content_disposition: str) -> str | None:
+    if not content_disposition:
+        return None
+    m_star = CD_FILENAME_STAR_RE.search(content_disposition)
+    if m_star:
+        return unquote(m_star.group(1)).strip()
+    m = CD_FILENAME_RE.search(content_disposition)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
 def _guess_extension(url: str, mime: str, kind: str, is_hls: bool) -> str:
     if is_hls:
         return "mp4"
     path_ext = Path(urlparse(url).path).suffix.lower().lstrip(".")
     if kind == "video" and f".{path_ext}" in VIDEO_EXTENSIONS:
         return path_ext
+    if kind == "audio" and f".{path_ext}" in AUDIO_EXTENSIONS:
+        return path_ext
     if kind == "image" and f".{path_ext}" in IMAGE_EXTENSIONS:
         return "jpg" if path_ext == "jpeg" else path_ext
+    if kind == "file" and f".{path_ext}" in FILE_EXTENSIONS:
+        return path_ext
 
     mime_main = mime.split(";")[0].strip().lower()
     mime_map = {
         "video/mp4": "mp4",
         "video/webm": "webm",
         "video/quicktime": "mov",
+        "audio/mpeg": "mp3",
+        "audio/mp4": "m4a",
+        "audio/x-m4a": "m4a",
+        "audio/aac": "aac",
+        "audio/ogg": "ogg",
+        "audio/wav": "wav",
+        "audio/flac": "flac",
         "image/jpeg": "jpg",
         "image/png": "png",
         "image/webp": "webp",
         "image/gif": "gif",
         "image/avif": "avif",
+        "application/pdf": "pdf",
+        "application/zip": "zip",
+        "application/x-zip-compressed": "zip",
+        "application/x-rar-compressed": "rar",
+        "application/vnd.rar": "rar",
+        "application/x-7z-compressed": "7z",
+        "application/gzip": "gz",
+        "application/epub+zip": "epub",
+        "application/msword": "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+        "application/vnd.ms-excel": "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+        "application/vnd.ms-powerpoint": "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
     }
-    return mime_map.get(mime_main, "mp4" if kind == "video" else "jpg")
+    defaults = {"video": "mp4", "audio": "mp3", "image": "jpg", "file": "bin"}
+    return mime_map.get(mime_main, defaults.get(kind, "bin"))
 
 
-def _build_filename(page_title: str, kind: str, ext: str, index: int) -> str:
+def _build_filename(
+    page_title: str, kind: str, ext: str, index: int, *, preferred_name: str | None = None
+) -> str:
+    if preferred_name:
+        clean_pref = re.sub(r'[\\/:*?"<>|\r\n]+', "_", preferred_name).strip("._ ")
+        if clean_pref:
+            if "." not in clean_pref and ext:
+                return f"{clean_pref}.{ext}"
+            return clean_pref[:96]
     safe_title = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", page_title).strip("_")[:36]
-    prefix = safe_title or ("video" if kind == "video" else "image")
+    prefix = safe_title or kind
     return f"{prefix}_{index}.{ext}"
 
 
@@ -193,8 +280,10 @@ def _parse_content_size(headers: dict[str, str]) -> int | None:
     return None
 
 
-def _classify_response(url: str, content_type: str) -> tuple[str, bool] | None:
-    """Classify a network response as ('video', is_hls) or ('image', False), or None."""
+def _classify_response(
+    url: str, content_type: str, content_disposition: str = ""
+) -> tuple[str, bool] | None:
+    """Classify response as (kind, is_hls) where kind in video/audio/image/file, or None."""
     parsed = urlparse(url)
     if parsed.scheme.lower() not in {"http", "https"}:
         return None
@@ -213,6 +302,16 @@ def _classify_response(url: str, content_type: str) -> tuple[str, bool] | None:
         if mime == "video/mp2t":
             return None
         return ("video", False)
+
+    if mime.startswith("audio/") or suffix in AUDIO_EXTENSIONS:
+        return ("audio", False)
+
+    if any(mime.startswith(p) for p in FILE_MIME_PREFIXES) or suffix in FILE_EXTENSIONS:
+        return ("file", False)
+
+    if "attachment" in content_disposition.lower():
+        if not any(mime.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES):
+            return ("file", False)
 
     if any(bad in mime for bad in IGNORED_IMAGE_MIME):
         return None
@@ -238,7 +337,30 @@ def _parse_hls_metadata(text: str) -> tuple[int | None, int | None, float | None
     return max_w, max_h, total_duration
 
 
-def _filter_forward_headers(raw_headers: dict[str, str], fallback_referer: str, ua: str) -> dict[str, str]:
+def _parse_cookie_string(raw_cookie: str, target_url: str) -> list[dict[str, Any]]:
+    """Parse standard HTTP Cookie header ('k=v; k2=v2') for Playwright context injection."""
+    parsed = urlparse(target_url)
+    if not parsed.hostname:
+        return []
+    cookies: list[dict[str, Any]] = []
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    for part in raw_cookie.split(";"):
+        if "=" not in part:
+            continue
+        name, val = part.split("=", 1)
+        name = name.strip()
+        val = val.strip()
+        if name:
+            cookies.append({"name": name, "value": val, "url": origin})
+    return cookies
+
+
+def _filter_forward_headers(
+    raw_headers: dict[str, str],
+    fallback_referer: str,
+    ua: str,
+    custom_cookie: str | None = None,
+) -> dict[str, str]:
     headers: dict[str, str] = {}
     for k, v in raw_headers.items():
         lk = k.lower()
@@ -248,15 +370,24 @@ def _filter_forward_headers(raw_headers: dict[str, str], fallback_referer: str, 
         headers["Referer"] = fallback_referer
     if not any(k.lower() == "user-agent" for k in headers):
         headers["User-Agent"] = ua
+    if custom_cookie and not any(k.lower() == "cookie" for k in headers):
+        headers["Cookie"] = custom_cookie
     return headers
 
 
 DOM_EXTRACT_JS = r"""
 () => {
+  const FILE_EXTS = [
+    '.pdf', '.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz',
+    '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+    '.epub', '.csv', '.txt', '.apk', '.dmg', '.exe', '.msi', '.iso'
+  ];
+  const AUDIO_EXTS = ['.mp3', '.m4a', '.aac', '.ogg', '.opus', '.wav', '.flac', '.wma'];
+
   const toAbs = (raw) => {
     if (!raw || typeof raw !== 'string') return null;
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:') || trimmed.startsWith('javascript:')) {
+    if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:') || trimmed.startsWith('javascript:') || trimmed.startsWith('#')) {
       return null;
     }
     try {
@@ -286,8 +417,14 @@ DOM_EXTRACT_JS = r"""
     return bestUrl;
   };
 
+  const pathnameOf = (u) => {
+    try { return new URL(u).pathname.toLowerCase(); } catch { return ''; }
+  };
+
   const videos = [];
+  const audios = [];
   const images = [];
+  const files = [];
 
   for (const v of document.querySelectorAll('video')) {
     const poster = toAbs(v.poster);
@@ -309,6 +446,19 @@ DOM_EXTRACT_JS = r"""
     }
   }
 
+  for (const a of document.querySelectorAll('audio')) {
+    const urls = [a.currentSrc, a.src, ...Array.from(a.querySelectorAll('source')).map(s => s.src)];
+    for (const raw of urls) {
+      const abs = toAbs(raw);
+      if (abs) {
+        audios.push({
+          url: abs,
+          duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : null,
+        });
+      }
+    }
+  }
+
   for (const img of document.querySelectorAll('img')) {
     const candidates = [
       img.getAttribute('data-original'),
@@ -325,6 +475,31 @@ DOM_EXTRACT_JS = r"""
     const w = img.naturalWidth || img.clientWidth || null;
     const h = img.naturalHeight || img.clientHeight || null;
     images.push({ url: picked, width: w, height: h });
+  }
+
+  for (const link of document.querySelectorAll('a[href]')) {
+    const abs = toAbs(link.getAttribute('href'));
+    if (!abs) continue;
+    const p = pathnameOf(abs);
+    const hasDownloadAttr = link.hasAttribute('download');
+    const dlName = (link.getAttribute('download') || link.textContent || '').trim().slice(0, 80);
+
+    if (AUDIO_EXTS.some(ext => p.endsWith(ext))) {
+      audios.push({ url: abs, duration: null, name: dlName || null });
+    } else if (FILE_EXTS.some(ext => p.endsWith(ext)) || hasDownloadAttr) {
+      files.push({ url: abs, name: dlName || null });
+    }
+  }
+
+  for (const el of document.querySelectorAll('embed[src], object[data], iframe[src]')) {
+    const raw = el.getAttribute('src') || el.getAttribute('data');
+    const abs = toAbs(raw);
+    if (!abs) continue;
+    const p = pathnameOf(abs);
+    const typeAttr = (el.getAttribute('type') || '').toLowerCase();
+    if (FILE_EXTS.some(ext => p.endsWith(ext)) || typeAttr === 'application/pdf') {
+      files.push({ url: abs, name: null });
+    }
   }
 
   for (const meta of document.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]')) {
@@ -353,7 +528,7 @@ DOM_EXTRACT_JS = r"""
     }
   }
 
-  return { videos, images };
+  return { videos, audios, images, files };
 }
 """
 
@@ -421,18 +596,9 @@ class SnifferEngine:
                 await self._playwright.stop()
                 self._playwright = None
 
-    async def sniff(self, url: str, *, mobile_mode: bool = False) -> SniffResult:
-        started = time.perf_counter()
-        validated_url = await validate_public_url(
-            url, allow_private=self._settings.allow_private_urls
-        )
-
-        async with self._semaphore:
-            return await self._sniff_isolated(validated_url, mobile_mode=mobile_mode, started=started)
-
-    async def _sniff_isolated(
-        self, url: str, *, mobile_mode: bool, started: float
-    ) -> SniffResult:
+    async def _create_guarded_context(
+        self, url: str, *, mobile_mode: bool, custom_cookie: str | None
+    ):
         browser = await self._ensure_browser()
         ua = MOBILE_UA if mobile_mode else DESKTOP_UA
         viewport = {"width": 390, "height": 844} if mobile_mode else {"width": 1366, "height": 900}
@@ -448,8 +614,11 @@ class SnifferEngine:
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
         )
+        if custom_cookie:
+            cookie_objs = _parse_cookie_string(custom_cookie, url)
+            if cookie_objs:
+                await context.add_cookies(cookie_objs)
 
-        # Cache hostname validation results per sniff session to avoid redundant DNS lookups.
         host_decision_cache: dict[str, bool] = {}
 
         async def ssrf_route_guard(route: Route) -> None:
@@ -477,6 +646,317 @@ class SnifferEngine:
                 await route.abort("blockedbyclient")
 
         await context.route("**/*", ssrf_route_guard)
+        return context, ua
+
+    async def _probe_direct_url(
+        self, url: str, *, ua: str, custom_cookie: str | None, started: float
+    ) -> SniffResult | None:
+        """Fast-path when user directly pastes a downloadable file/media URL (PDF/ZIP/MP4/MP3/M3U8)."""
+        req_headers = {"User-Agent": ua, "Range": "bytes=0-1023"}
+        if custom_cookie:
+            req_headers["Cookie"] = custom_cookie
+
+        timeout = httpx.Timeout(connect=3.5, read=5.0, write=3.5, pool=3.5)
+        current_url = url
+        try:
+            async with httpx.AsyncClient(
+                timeout=timeout, follow_redirects=False, verify=False
+            ) as client:
+                for _ in range(5):
+                    await validate_public_url(
+                        current_url, allow_private=self._settings.allow_private_urls
+                    )
+                    req = client.build_request("GET", current_url, headers=req_headers)
+                    resp = await client.send(req, stream=True)
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("location")
+                        await resp.aclose()
+                        if not location:
+                            return None
+                        current_url = urljoin(current_url, location)
+                        continue
+                    try:
+                        if resp.status_code >= 400:
+                            return None
+                        ct = resp.headers.get("content-type", "")
+                        cd = resp.headers.get("content-disposition", "")
+                        classified = _classify_response(current_url, ct, cd)
+                        if not classified:
+                            return None
+
+                        kind, is_hls = classified
+                        lower_headers = {k.lower(): v for k, v in resp.headers.items()}
+                        size = _parse_content_size(lower_headers)
+                        ext = _guess_extension(current_url, ct, kind, is_hls)
+                        cd_name = _extract_cd_filename(cd)
+                        url_basename = unquote(Path(urlparse(current_url).path).name)
+                        preferred = cd_name or (url_basename if "." in url_basename else None)
+
+                        width = height = None
+                        duration = None
+                        if is_hls:
+                            body = await resp.aread()
+                            text = body[:65536].decode("utf-8", errors="ignore")
+                            if "#EXTM3U" in text:
+                                width, height, duration = _parse_hls_metadata(text)
+
+                        store_headers = {"User-Agent": ua}
+                        if custom_cookie:
+                            store_headers["Cookie"] = custom_cookie
+
+                        item = MediaItem(
+                            id=secrets.token_urlsafe(12),
+                            kind=kind,
+                            url=current_url,
+                            mime=ct.split(";")[0].strip() or f"{kind}/{ext}",
+                            ext=ext,
+                            is_hls=is_hls,
+                            size=size,
+                            width=width,
+                            height=height,
+                            duration=duration,
+                            source="direct",
+                            filename=_build_filename(
+                                urlparse(current_url).netloc, kind, ext, 1, preferred_name=preferred
+                            ),
+                            label="直链资源",
+                        )
+                        self._store.register(item, store_headers)
+                        elapsed_ms = int((time.perf_counter() - started) * 1000)
+                        return SniffResult(
+                            page_url=current_url,
+                            page_title=item.filename,
+                            elapsed_ms=elapsed_ms,
+                            videos=[item] if kind == "video" else [],
+                            audios=[item] if kind == "audio" else [],
+                            images=[item] if kind == "image" else [],
+                            files=[item] if kind == "file" else [],
+                        )
+                    finally:
+                        await resp.aclose()
+        except Exception:
+            return None
+        return None
+
+    async def sniff(
+        self,
+        url: str,
+        *,
+        mobile_mode: bool = False,
+        custom_cookie: str | None = None,
+    ) -> SniffResult:
+        started = time.perf_counter()
+        validated_url = await validate_public_url(
+            url, allow_private=self._settings.allow_private_urls
+        )
+        ua = MOBILE_UA if mobile_mode else DESKTOP_UA
+        clean_cookie = (custom_cookie or "").strip() or None
+
+        # 1. Direct downloadable file / media link fast-path (no browser needed).
+        direct = await self._probe_direct_url(
+            validated_url, ua=ua, custom_cookie=clean_cookie, started=started
+        )
+        if direct is not None:
+            return direct
+
+        # 2. Dedicated platform fast-path via yt-dlp (non-generic extractors only).
+        ytdlp_res = await probe_with_ytdlp(validated_url, custom_cookie=clean_cookie)
+        if ytdlp_res is not None:
+            return self._register_ytdlp_result(
+                ytdlp_res, ua=ua, custom_cookie=clean_cookie, started=started
+            )
+
+        # 3. Universal Playwright deep sniffer for niche / general websites.
+        async with self._semaphore:
+            return await self._sniff_isolated(
+                validated_url,
+                mobile_mode=mobile_mode,
+                custom_cookie=clean_cookie,
+                started=started,
+            )
+
+    def _register_ytdlp_result(
+        self,
+        res,
+        *,
+        ua: str,
+        custom_cookie: str | None,
+        started: float,
+    ) -> SniffResult:
+        headers: dict[str, str] = {"Referer": res.page_url, "User-Agent": ua}
+        if custom_cookie:
+            headers["Cookie"] = custom_cookie
+
+        videos: list[MediaItem] = []
+        audios: list[MediaItem] = []
+        images: list[MediaItem] = []
+
+        for idx, v in enumerate(res.videos, 1):
+            suffix = f"_{v.height}p" if v.height else f"_{idx}"
+            item = MediaItem(
+                id=secrets.token_urlsafe(12),
+                kind="video",
+                url=v.url,
+                mime=v.mime,
+                ext=v.ext,
+                is_hls=False,
+                size=v.size,
+                width=v.width,
+                height=v.height,
+                duration=v.duration,
+                poster=v.poster,
+                source="ytdlp",
+                filename=_build_filename(f"{res.title}{suffix}", "video", v.ext, idx),
+                label=v.label,
+                ytdlp_format=v.ytdlp_format,
+                page_url=v.page_url,
+            )
+            self._store.register(item, headers)
+            videos.append(item)
+
+        for idx, a in enumerate(res.audios, 1):
+            item = MediaItem(
+                id=secrets.token_urlsafe(12),
+                kind="audio",
+                url=a.url,
+                mime="audio/mpeg" if a.ext == "mp3" else a.mime,
+                ext=a.ext,
+                size=a.size,
+                duration=a.duration,
+                source="ytdlp",
+                filename=_build_filename(res.title, "audio", a.ext, idx),
+                label=a.label,
+                ytdlp_format=a.ytdlp_format,
+                page_url=a.page_url,
+            )
+            self._store.register(item, headers)
+            audios.append(item)
+
+        for idx, img in enumerate(res.images, 1):
+            item = MediaItem(
+                id=secrets.token_urlsafe(12),
+                kind="image",
+                url=img.url,
+                mime=img.mime,
+                ext=img.ext,
+                source="ytdlp",
+                filename=_build_filename(res.title, "image", img.ext, idx),
+                label=img.label,
+                page_url=img.page_url,
+            )
+            self._store.register(item, headers)
+            images.append(item)
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return SniffResult(
+            page_url=res.page_url,
+            page_title=res.title or urlparse(res.page_url).netloc,
+            elapsed_ms=elapsed_ms,
+            videos=videos,
+            audios=audios,
+            images=images,
+            files=[],
+        )
+
+    async def capture_screenshot(
+        self,
+        url: str,
+        *,
+        mobile_mode: bool = False,
+        custom_cookie: str | None = None,
+    ) -> MediaItem:
+        validated_url = await validate_public_url(
+            url, allow_private=self._settings.allow_private_urls
+        )
+        clean_cookie = (custom_cookie or "").strip() or None
+
+        async with self._semaphore:
+            context, ua = await self._create_guarded_context(
+                validated_url, mobile_mode=mobile_mode, custom_cookie=clean_cookie
+            )
+            try:
+                page = await context.new_page()
+                try:
+                    await page.goto(
+                        validated_url,
+                        wait_until="domcontentloaded",
+                        timeout=self._settings.sniff_timeout_ms,
+                    )
+                except Exception:
+                    pass
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=5000)
+                except Exception:
+                    pass
+
+                # Scroll gently to load lazy images, capped so infinite feeds don't explode height.
+                dims = await page.evaluate(
+                    """async (maxH) => {
+                        const step = Math.max(window.innerHeight, 600);
+                        const limit = Math.min(document.body.scrollHeight || step, maxH);
+                        for (let y = 0; y <= limit; y += step) {
+                            window.scrollTo(0, y);
+                            await new Promise(r => setTimeout(r, 180));
+                        }
+                        window.scrollTo(0, 0);
+                        await new Promise(r => setTimeout(r, 250));
+                        return {
+                            width: Math.max(document.documentElement.clientWidth, window.innerWidth),
+                            height: Math.min(Math.max(document.body.scrollHeight, window.innerHeight), maxH)
+                        };
+                    }""",
+                    MAX_SCREENSHOT_HEIGHT,
+                )
+
+                title = ""
+                try:
+                    title = (await page.title()).strip()
+                except Exception:
+                    pass
+
+                shot_id = secrets.token_urlsafe(12)
+                shot_path = self._settings.temp_dir / f"shot_{shot_id}.jpg"
+                clip_w = max(320, int(dims.get("width") or 1280))
+                clip_h = max(320, min(int(dims.get("height") or 900), MAX_SCREENSHOT_HEIGHT))
+
+                await page.screenshot(
+                    path=str(shot_path),
+                    type="jpeg",
+                    quality=88,
+                    clip={"x": 0, "y": 0, "width": clip_w, "height": clip_h},
+                )
+            finally:
+                await context.close()
+
+        size = shot_path.stat().st_size
+        item = MediaItem(
+            id=shot_id,
+            kind="image",
+            url=validated_url,
+            mime="image/jpeg",
+            ext="jpg",
+            size=size,
+            width=clip_w,
+            height=clip_h,
+            source="screenshot",
+            filename=_build_filename(title or urlparse(validated_url).netloc, "screenshot", "jpg", 1),
+            label="整页长截图",
+            local_path=str(shot_path),
+        )
+        self._store.register(item, {"User-Agent": ua})
+        return item
+
+    async def _sniff_isolated(
+        self,
+        url: str,
+        *,
+        mobile_mode: bool,
+        custom_cookie: str | None,
+        started: float,
+    ) -> SniffResult:
+        context, ua = await self._create_guarded_context(
+            url, mobile_mode=mobile_mode, custom_cookie=custom_cookie
+        )
 
         # url -> (candidate_dict, headers)
         captured: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
@@ -490,7 +970,8 @@ class SnifferEngine:
                 res_url = response.url
                 resp_headers = await response.all_headers()
                 content_type = resp_headers.get("content-type", "")
-                classified = _classify_response(res_url, content_type)
+                content_disp = resp_headers.get("content-disposition", "")
+                classified = _classify_response(res_url, content_type, content_disp)
                 if not classified:
                     return
 
@@ -498,9 +979,11 @@ class SnifferEngine:
                 size = _parse_content_size(resp_headers)
                 if kind == "image" and size is not None and size < 2048:
                     return
+                if kind == "audio" and size is not None and size < 4096:
+                    return
 
                 req_headers = await response.request.all_headers()
-                fwd_headers = _filter_forward_headers(req_headers, url, ua)
+                fwd_headers = _filter_forward_headers(req_headers, url, ua, custom_cookie)
 
                 width: int | None = None
                 height: int | None = None
@@ -514,6 +997,7 @@ class SnifferEngine:
                         pass
 
                 ext = _guess_extension(res_url, content_type, kind, is_hls)
+                cd_name = _extract_cd_filename(content_disp)
                 existing = captured.get(res_url)
                 if existing:
                     meta, _ = existing
@@ -521,12 +1005,14 @@ class SnifferEngine:
                     meta["width"] = meta["width"] or width
                     meta["height"] = meta["height"] or height
                     meta["duration"] = meta["duration"] or duration
+                    meta["preferred_name"] = meta.get("preferred_name") or cd_name
                 else:
                     captured[res_url] = (
                         {
                             "kind": kind,
                             "url": res_url,
-                            "mime": content_type.split(";")[0].strip() or ("application/vnd.apple.mpegurl" if is_hls else f"{kind}/{ext}"),
+                            "mime": content_type.split(";")[0].strip()
+                            or ("application/vnd.apple.mpegurl" if is_hls else f"{kind}/{ext}"),
                             "ext": ext,
                             "is_hls": is_hls,
                             "size": size,
@@ -535,6 +1021,7 @@ class SnifferEngine:
                             "duration": duration,
                             "poster": None,
                             "source": "network",
+                            "preferred_name": cd_name,
                         },
                         fwd_headers,
                     )
@@ -566,7 +1053,6 @@ class SnifferEngine:
             except Exception:
                 pass
 
-            # Scroll gently to trigger lazy-loaded images & embedded players.
             try:
                 await page.evaluate(
                     """async () => {
@@ -582,7 +1068,6 @@ class SnifferEngine:
             except Exception:
                 pass
 
-            # Attempt to trigger video playback across main frame and child frames.
             for frame in page.frames:
                 try:
                     await frame.evaluate(TRIGGER_PLAY_JS)
@@ -600,15 +1085,23 @@ class SnifferEngine:
             except Exception:
                 page_title = ""
 
-            # Extract DOM media across main frame and all accessible iframes.
-            default_headers = {"Referer": final_url, "User-Agent": ua}
+            default_headers: dict[str, str] = {"Referer": final_url, "User-Agent": ua}
+            if custom_cookie:
+                default_headers["Cookie"] = custom_cookie
+
             for frame in page.frames:
                 try:
                     dom_data = await frame.evaluate(DOM_EXTRACT_JS)
                 except Exception:
                     continue
 
-                frame_headers = {"Referer": frame.url or final_url, "User-Agent": ua}
+                frame_headers: dict[str, str] = {
+                    "Referer": frame.url or final_url,
+                    "User-Agent": ua,
+                }
+                if custom_cookie:
+                    frame_headers["Cookie"] = custom_cookie
+
                 for vid in dom_data.get("videos", []):
                     v_url = vid.get("url")
                     if not v_url:
@@ -635,6 +1128,34 @@ class SnifferEngine:
                                 "duration": vid.get("duration"),
                                 "poster": vid.get("poster"),
                                 "source": "dom",
+                                "preferred_name": None,
+                            },
+                            frame_headers,
+                        )
+
+                for aud in dom_data.get("audios", []):
+                    a_url = aud.get("url")
+                    if not a_url:
+                        continue
+                    ext = _guess_extension(a_url, "", "audio", False)
+                    if a_url in captured:
+                        meta, _ = captured[a_url]
+                        meta["duration"] = meta["duration"] or aud.get("duration")
+                    else:
+                        captured[a_url] = (
+                            {
+                                "kind": "audio",
+                                "url": a_url,
+                                "mime": f"audio/{'mpeg' if ext == 'mp3' else ext}",
+                                "ext": ext,
+                                "is_hls": False,
+                                "size": None,
+                                "width": None,
+                                "height": None,
+                                "duration": aud.get("duration"),
+                                "poster": None,
+                                "source": "dom",
+                                "preferred_name": aud.get("name"),
                             },
                             frame_headers,
                         )
@@ -665,11 +1186,36 @@ class SnifferEngine:
                                 "duration": None,
                                 "poster": None,
                                 "source": "dom",
+                                "preferred_name": None,
                             },
                             frame_headers,
                         )
 
-            # Fallback: scan page HTML for direct m3u8/mp4 URLs embedded in scripts if no video found yet.
+                for f_item in dom_data.get("files", []):
+                    f_url = f_item.get("url")
+                    if not f_url or f_url in captured:
+                        continue
+                    ext = _guess_extension(f_url, "", "file", False)
+                    url_basename = unquote(Path(urlparse(f_url).path).name)
+                    pref = f_item.get("name") or (url_basename if "." in url_basename else None)
+                    captured[f_url] = (
+                        {
+                            "kind": "file",
+                            "url": f_url,
+                            "mime": "application/pdf" if ext == "pdf" else "application/octet-stream",
+                            "ext": ext,
+                            "is_hls": False,
+                            "size": None,
+                            "width": None,
+                            "height": None,
+                            "duration": None,
+                            "poster": None,
+                            "source": "dom",
+                            "preferred_name": pref,
+                        },
+                        frame_headers,
+                    )
+
             has_video = any(m["kind"] == "video" for m, _ in captured.values())
             if not has_video:
                 for frame in page.frames:
@@ -700,20 +1246,17 @@ class SnifferEngine:
                                 "duration": None,
                                 "poster": None,
                                 "source": "script",
+                                "preferred_name": None,
                             },
                             default_headers,
                         )
         finally:
             await context.close()
 
-        # Filter out private URLs discovered via DOM/script before registering into MediaStore.
-        videos: list[MediaItem] = []
-        images: list[MediaItem] = []
-        v_idx = 0
-        i_idx = 0
-
         raw_videos: list[tuple[dict[str, Any], dict[str, str]]] = []
+        raw_audios: list[tuple[dict[str, Any], dict[str, str]]] = []
         raw_images: list[tuple[dict[str, Any], dict[str, str]]] = []
+        raw_files: list[tuple[dict[str, Any], dict[str, str]]] = []
 
         for meta, headers in captured.values():
             try:
@@ -724,13 +1267,20 @@ class SnifferEngine:
                 continue
             if meta["kind"] == "video":
                 raw_videos.append((meta, headers))
+            elif meta["kind"] == "audio":
+                raw_audios.append((meta, headers))
+            elif meta["kind"] == "file":
+                raw_files.append((meta, headers))
             else:
                 raw_images.append((meta, headers))
 
-        # Verify script/dom-extracted videos with a fast lightweight probe so dead/placeholder links are dropped.
-        raw_videos = await self._verify_unconfirmed_videos(raw_videos)
+        # Verify unconfirmed video / audio / file candidates to drop dead/placeholder links and fetch real sizes.
+        raw_videos, raw_audios, raw_files = await asyncio.gather(
+            self._verify_unconfirmed(raw_videos, kind="video"),
+            self._verify_unconfirmed(raw_audios, kind="audio"),
+            self._verify_unconfirmed(raw_files, kind="file"),
+        )
 
-        # Rank videos: larger resolution / known size / network-captured first.
         raw_videos.sort(
             key=lambda pair: (
                 1 if pair[0]["source"] == "network" else 0,
@@ -739,7 +1289,10 @@ class SnifferEngine:
             ),
             reverse=True,
         )
-        # Rank images: larger dimensions / larger file size first.
+        raw_audios.sort(
+            key=lambda pair: (1 if pair[0]["source"] == "network" else 0, pair[0]["size"] or 0),
+            reverse=True,
+        )
         raw_images.sort(
             key=lambda pair: (
                 (pair[0]["width"] or 0) * (pair[0]["height"] or 0),
@@ -747,9 +1300,14 @@ class SnifferEngine:
             ),
             reverse=True,
         )
+        raw_files.sort(key=lambda pair: pair[0]["size"] or 0, reverse=True)
 
-        for meta, headers in raw_videos:
-            v_idx += 1
+        videos: list[MediaItem] = []
+        audios: list[MediaItem] = []
+        images: list[MediaItem] = []
+        files: list[MediaItem] = []
+
+        for idx, (meta, headers) in enumerate(raw_videos, 1):
             item = MediaItem(
                 id=secrets.token_urlsafe(12),
                 kind="video",
@@ -763,30 +1321,64 @@ class SnifferEngine:
                 duration=meta["duration"],
                 poster=meta["poster"],
                 source=meta["source"],
-                filename=_build_filename(page_title, "video", meta["ext"], v_idx),
+                filename=_build_filename(
+                    page_title, "video", meta["ext"], idx, preferred_name=meta.get("preferred_name")
+                ),
             )
             self._store.register(item, headers)
             videos.append(item)
 
-        for meta, headers in raw_images:
-            i_idx += 1
+        for idx, (meta, headers) in enumerate(raw_audios, 1):
+            item = MediaItem(
+                id=secrets.token_urlsafe(12),
+                kind="audio",
+                url=meta["url"],
+                mime=meta["mime"],
+                ext=meta["ext"],
+                size=meta["size"],
+                duration=meta["duration"],
+                source=meta["source"],
+                filename=_build_filename(
+                    page_title, "audio", meta["ext"], idx, preferred_name=meta.get("preferred_name")
+                ),
+            )
+            self._store.register(item, headers)
+            audios.append(item)
+
+        for idx, (meta, headers) in enumerate(raw_images, 1):
             item = MediaItem(
                 id=secrets.token_urlsafe(12),
                 kind="image",
                 url=meta["url"],
                 mime=meta["mime"],
                 ext=meta["ext"],
-                is_hls=False,
                 size=meta["size"],
                 width=meta["width"],
                 height=meta["height"],
-                duration=None,
-                poster=None,
                 source=meta["source"],
-                filename=_build_filename(page_title, "image", meta["ext"], i_idx),
+                filename=_build_filename(page_title, "image", meta["ext"], idx),
             )
             self._store.register(item, headers)
             images.append(item)
+
+        for idx, (meta, headers) in enumerate(raw_files, 1):
+            url_basename = unquote(Path(urlparse(meta["url"]).path).name)
+            pref = meta.get("preferred_name") or (url_basename if "." in url_basename else None)
+            item = MediaItem(
+                id=secrets.token_urlsafe(12),
+                kind="file",
+                url=meta["url"],
+                mime=meta["mime"],
+                ext=meta["ext"],
+                size=meta["size"],
+                source=meta["source"],
+                filename=_build_filename(
+                    page_title, "file", meta["ext"], idx, preferred_name=pref
+                ),
+                label=meta["ext"].upper(),
+            )
+            self._store.register(item, headers)
+            files.append(item)
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return SniffResult(
@@ -794,12 +1386,17 @@ class SnifferEngine:
             page_title=page_title or urlparse(final_url).netloc,
             elapsed_ms=elapsed_ms,
             videos=videos,
+            audios=audios,
             images=images,
+            files=files,
             warnings=warnings,
         )
 
-    async def _verify_unconfirmed_videos(
-        self, candidates: list[tuple[dict[str, Any], dict[str, str]]]
+    async def _verify_unconfirmed(
+        self,
+        candidates: list[tuple[dict[str, Any], dict[str, str]]],
+        *,
+        kind: str,
     ) -> list[tuple[dict[str, Any], dict[str, str]]]:
         confirmed: list[tuple[dict[str, Any], dict[str, str]]] = []
         to_probe: list[tuple[dict[str, Any], dict[str, str]]] = []
@@ -813,7 +1410,7 @@ class SnifferEngine:
         if not to_probe:
             return confirmed
 
-        probe_subset = to_probe[:MAX_SCRIPT_PROBES]
+        probe_subset = to_probe[:MAX_PROBES_PER_KIND]
         timeout = httpx.Timeout(connect=3.0, read=4.0, write=3.0, pool=3.0)
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, verify=False
@@ -845,14 +1442,20 @@ class SnifferEngine:
                             if resp.status_code >= 400:
                                 return None
                             ct = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                            cd = resp.headers.get("content-disposition", "")
                             if any(ct.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES):
                                 return None
 
                             if ct:
                                 meta["mime"] = ct
-                            if any(t in ct for t in HLS_CONTENT_TYPES):
+                            if kind == "video" and any(t in ct for t in HLS_CONTENT_TYPES):
                                 meta["is_hls"] = True
                                 meta["ext"] = "mp4"
+                            elif kind == "file":
+                                meta["ext"] = _guess_extension(current_url, ct, "file", False)
+                                cd_name = _extract_cd_filename(cd)
+                                if cd_name:
+                                    meta["preferred_name"] = cd_name
 
                             size = _parse_content_size(
                                 {k.lower(): v for k, v in resp.headers.items()}
@@ -884,4 +1487,3 @@ class SnifferEngine:
             if item is not None:
                 confirmed.append(item)
         return confirmed
-

@@ -1,0 +1,493 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import yt_dlp
+
+from backend.config import Settings
+from backend.media_service import _format_ffmpeg_headers
+from backend.security import validate_public_url
+from backend.sniffer import StoredMedia
+
+logger = logging.getLogger(__name__)
+
+VALID_JOB_KINDS = {"hls_mp4", "ytdlp_mp4", "extract_mp3"}
+
+
+class _JobCancelled(Exception):
+    """Internal signal to abort an in-progress yt-dlp/ffmpeg job."""
+
+
+@dataclass
+class JobState:
+    id: str
+    media_id: str
+    kind: str  # "hls_mp4" | "ytdlp_mp4" | "extract_mp3"
+    filename: str
+    mime: str
+    status: str = "pending"  # "pending" | "running" | "done" | "error" | "cancelled"
+    progress: int | None = 0  # 0..100, or None when indeterminate
+    message: str = "等待处理..."
+    size: int | None = None
+    output_path: Path | None = None
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+    cancelled: bool = False
+    process: asyncio.subprocess.Process | None = None
+    task: asyncio.Task[None] | None = None
+    subscribers: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "media_id": self.media_id,
+            "kind": self.kind,
+            "status": self.status,
+            "progress": self.progress,
+            "message": self.message,
+            "filename": self.filename,
+            "mime": self.mime,
+            "size": self.size,
+            "error": self.error,
+            "download_url": f"/api/jobs/{self.id}/file" if self.status == "done" else None,
+        }
+
+
+def _format_mmss(seconds: float) -> str:
+    total = max(0, int(seconds))
+    m, s = divmod(total, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _format_mb(byte_count: int) -> str:
+    if byte_count < 1024 * 1024:
+        return f"{byte_count / 1024:.0f} KB"
+    return f"{byte_count / (1024 * 1024):.1f} MB"
+
+
+class JobManager:
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._jobs: dict[str, JobState] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _prune(self) -> None:
+        cutoff = time.time() - self._settings.media_ttl_seconds
+        expired = [
+            jid
+            for jid, j in self._jobs.items()
+            if j.status in {"done", "error", "cancelled"} and j.created_at < cutoff
+        ]
+        for jid in expired:
+            self._jobs.pop(jid, None)
+
+    def get(self, job_id: str) -> JobState | None:
+        self._prune()
+        return self._jobs.get(job_id)
+
+    def _notify(self, job: JobState) -> None:
+        snap = job.snapshot()
+        for q in list(job.subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(snap)
+            except asyncio.QueueFull:
+                pass
+
+    def _notify_threadsafe(self, job: JobState) -> None:
+        if self._loop and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._notify, job)
+
+    def create_job(self, stored: StoredMedia, kind: str) -> JobState:
+        self._prune()
+        if kind not in VALID_JOB_KINDS:
+            raise ValueError(f"不支持的任务类型: {kind}")
+
+        self._loop = asyncio.get_running_loop()
+        base_stem = Path(stored.item.filename or "media").stem
+        if kind == "extract_mp3":
+            filename = f"{base_stem}.mp3"
+            mime = "audio/mpeg"
+        else:
+            filename = f"{base_stem}.mp4"
+            mime = "video/mp4"
+
+        # Reuse already completed job for same (media_id, kind) if file still exists.
+        for existing in self._jobs.values():
+            if (
+                existing.media_id == stored.item.id
+                and existing.kind == kind
+                and existing.status == "done"
+                and existing.output_path
+                and existing.output_path.exists()
+            ):
+                return existing
+
+        job = JobState(
+            id=secrets.token_urlsafe(10),
+            media_id=stored.item.id,
+            kind=kind,
+            filename=filename,
+            mime=mime,
+            status="running",
+            progress=0,
+            message="任务已启动...",
+        )
+        self._jobs[job.id] = job
+        job.task = asyncio.create_task(self._run_job(job, stored))
+        return job
+
+    async def cancel(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if not job:
+            return False
+        if job.status in {"done", "error", "cancelled"}:
+            return True
+        job.cancelled = True
+        job.status = "cancelled"
+        job.message = "已取消任务"
+        if job.process and job.process.returncode is None:
+            try:
+                job.process.kill()
+            except ProcessLookupError:
+                pass
+        if job.task and not job.task.done():
+            job.task.cancel()
+        self._notify(job)
+        return True
+
+    async def shutdown(self) -> None:
+        for job_id in list(self._jobs.keys()):
+            await self.cancel(job_id)
+
+    async def subscribe_sse(self, job_id: str) -> AsyncIterator[str]:
+        job = self.get(job_id)
+        if not job:
+            yield f"data: {json.dumps({'status': 'error', 'error': '任务不存在或已过期'}, ensure_ascii=False)}\n\n"
+            return
+
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+        job.subscribers.append(queue)
+        try:
+            yield f"data: {json.dumps(job.snapshot(), ensure_ascii=False)}\n\n"
+            if job.status in {"done", "error", "cancelled"}:
+                return
+            while True:
+                try:
+                    snap = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
+                    if snap["status"] in {"done", "error", "cancelled"}:
+                        break
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+                    if job.status in {"done", "error", "cancelled"}:
+                        yield f"data: {json.dumps(job.snapshot(), ensure_ascii=False)}\n\n"
+                        break
+        finally:
+            if queue in job.subscribers:
+                job.subscribers.remove(queue)
+
+    async def _run_job(self, job: JobState, stored: StoredMedia) -> None:
+        try:
+            if job.kind == "ytdlp_mp4" or (
+                job.kind == "extract_mp3" and stored.item.ytdlp_format
+            ):
+                await self._run_ytdlp_job(job, stored)
+            elif job.kind == "hls_mp4":
+                await self._run_ffmpeg_hls(job, stored)
+            elif job.kind == "extract_mp3":
+                await self._run_ffmpeg_mp3(job, stored)
+        except (asyncio.CancelledError, _JobCancelled):
+            job.status = "cancelled"
+            job.message = "已取消任务"
+            self._notify(job)
+        except Exception as exc:
+            if job.cancelled:
+                job.status = "cancelled"
+                job.message = "已取消任务"
+            else:
+                logger.warning("Job %s (%s) failed: %s", job.id, job.kind, exc)
+                job.status = "error"
+                job.error = str(exc)
+                job.message = f"失败：{exc}"
+            self._notify(job)
+
+    async def _run_ffmpeg_with_progress(
+        self,
+        job: JobState,
+        cmd: list[str],
+        duration: float | None,
+        phase_label: str,
+    ) -> tuple[int, str]:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("服务端未安装 ffmpeg，无法处理该媒体") from exc
+
+        job.process = proc
+        stderr_task = asyncio.create_task(proc.stderr.read()) if proc.stderr else None
+        out_time_sec = 0.0
+        total_size = 0
+        last_push = 0.0
+
+        try:
+            assert proc.stdout is not None
+            while True:
+                if job.cancelled:
+                    proc.kill()
+                    raise _JobCancelled()
+                line_bytes = await proc.stdout.readline()
+                if not line_bytes:
+                    break
+                line = line_bytes.decode("utf-8", errors="ignore").strip()
+                if line.startswith("out_time_us="):
+                    raw = line.split("=", 1)[1]
+                    if raw.isdigit():
+                        out_time_sec = int(raw) / 1_000_000.0
+                elif line.startswith("total_size="):
+                    raw = line.split("=", 1)[1]
+                    if raw.isdigit():
+                        total_size = int(raw)
+                elif line.startswith("progress="):
+                    now = time.monotonic()
+                    if now - last_push >= 0.45:
+                        last_push = now
+                        if duration and duration > 0:
+                            pct = min(98, max(1, int((out_time_sec / duration) * 100)))
+                            job.progress = pct
+                            size_hint = f" · {_format_mb(total_size)}" if total_size else ""
+                            job.message = f"{phase_label} {pct}%{size_hint}"
+                        else:
+                            job.progress = None
+                            size_hint = f" · {_format_mb(total_size)}" if total_size else ""
+                            job.message = f"{phase_label} {_format_mmss(out_time_sec)}{size_hint}"
+                        self._notify(job)
+
+            rc = await asyncio.wait_for(proc.wait(), timeout=300)
+            stderr_bytes = await stderr_task if stderr_task else b""
+            return rc, stderr_bytes.decode("utf-8", errors="ignore").strip()
+        finally:
+            job.process = None
+
+    async def _run_ffmpeg_hls(self, job: JobState, stored: StoredMedia) -> None:
+        await validate_public_url(
+            stored.item.url, allow_private=self._settings.allow_private_urls
+        )
+        target_path = self._settings.temp_dir / f"{job.id}.mp4"
+        tmp_path = self._settings.temp_dir / f"{job.id}.tmp.mp4"
+        header_arg = _format_ffmpeg_headers(stored.headers)
+
+        attempts: list[tuple[str, list[str]]] = [
+            (
+                "无损封装 MP4",
+                ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"],
+            ),
+            (
+                "直拷封装 MP4",
+                ["-c", "copy", "-movflags", "+faststart"],
+            ),
+            (
+                "兼容转码 MP4",
+                [
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                ],
+            ),
+        ]
+
+        last_err = ""
+        for label, codec_args in attempts:
+            tmp_path.unlink(missing_ok=True)
+            job.message = f"正在{label}..."
+            self._notify(job)
+
+            cmd = [
+                self._settings.ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel", "error",
+                "-nostats",
+                "-progress", "pipe:1",
+                "-y",
+                "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
+            ]
+            if header_arg:
+                cmd.extend(["-headers", header_arg])
+            cmd.extend([
+                "-i", stored.item.url,
+                "-t", str(self._settings.max_hls_duration_seconds),
+                *codec_args,
+                str(tmp_path),
+            ])
+
+            rc, stderr = await self._run_ffmpeg_with_progress(
+                job, cmd, stored.item.duration, label
+            )
+            if rc == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                tmp_path.replace(target_path)
+                job.output_path = target_path
+                job.size = target_path.stat().st_size
+                stored.item.size = job.size
+                job.progress = 100
+                job.status = "done"
+                job.message = f"封装完成 ({_format_mb(job.size)})"
+                self._notify(job)
+                return
+            last_err = stderr
+
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"HLS 合并失败：{last_err[-180:] or '源流可能加密或已失效'}")
+
+    async def _run_ffmpeg_mp3(self, job: JobState, stored: StoredMedia) -> None:
+        await validate_public_url(
+            stored.item.url, allow_private=self._settings.allow_private_urls
+        )
+        target_path = self._settings.temp_dir / f"{job.id}.mp3"
+        tmp_path = self._settings.temp_dir / f"{job.id}.tmp.mp3"
+        header_arg = _format_ffmpeg_headers(stored.headers)
+
+        job.message = "正在提取 MP3 音频..."
+        self._notify(job)
+
+        cmd = [
+            self._settings.ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel", "error",
+            "-nostats",
+            "-progress", "pipe:1",
+            "-y",
+            "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
+        ]
+        if header_arg:
+            cmd.extend(["-headers", header_arg])
+        cmd.extend([
+            "-i", stored.item.url,
+            "-t", str(self._settings.max_hls_duration_seconds),
+            "-vn",
+            "-c:a", "libmp3lame",
+            "-q:a", "2",
+            str(tmp_path),
+        ])
+
+        rc, stderr = await self._run_ffmpeg_with_progress(
+            job, cmd, stored.item.duration, "提取 MP3"
+        )
+        if rc == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+            tmp_path.replace(target_path)
+            job.output_path = target_path
+            job.size = target_path.stat().st_size
+            job.progress = 100
+            job.status = "done"
+            job.message = f"MP3 提取完成 ({_format_mb(job.size)})"
+            self._notify(job)
+            return
+
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"音频提取失败：{stderr[-180:] or '源视频可能不含音轨'}")
+
+    async def _run_ytdlp_job(self, job: JobState, stored: StoredMedia) -> None:
+        target_url = stored.item.page_url or stored.item.url
+        await validate_public_url(
+            target_url, allow_private=self._settings.allow_private_urls
+        )
+        out_prefix = self._settings.temp_dir / f"{job.id}"
+        is_mp3 = job.kind == "extract_mp3"
+        expected_ext = "mp3" if is_mp3 else "mp4"
+        expected_path = self._settings.temp_dir / f"{job.id}.{expected_ext}"
+
+        last_push = 0.0
+
+        def progress_hook(d: dict[str, Any]) -> None:
+            nonlocal last_push
+            if job.cancelled:
+                raise _JobCancelled()
+            status = d.get("status")
+            now = time.monotonic()
+            if status == "downloading" and now - last_push >= 0.45:
+                last_push = now
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                if total > 0:
+                    pct = min(88, max(1, int((downloaded / total) * 88)))
+                    job.progress = pct
+                    job.message = f"下载中 {pct}% · {_format_mb(int(downloaded))}"
+                else:
+                    job.progress = None
+                    job.message = f"下载中 · {_format_mb(int(downloaded))}"
+                self._notify_threadsafe(job)
+            elif status == "finished":
+                job.progress = 90
+                job.message = "正在转码 MP3..." if is_mp3 else "正在合并封装 MP4..."
+                self._notify_threadsafe(job)
+
+        def _download_sync() -> Path:
+            opts: dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "outtmpl": f"{out_prefix}.%(ext)s",
+                "progress_hooks": [progress_hook],
+                "ffmpeg_location": self._settings.ffmpeg_bin,
+                "socket_timeout": 20,
+            }
+            if stored.headers:
+                opts["http_headers"] = dict(stored.headers)
+
+            if is_mp3:
+                opts["format"] = "bestaudio/best"
+                opts["postprocessors"] = [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "192",
+                    }
+                ]
+            else:
+                opts["format"] = stored.item.ytdlp_format or "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
+                opts["merge_output_format"] = "mp4"
+                opts["postprocessor_args"] = {"merger": ["-movflags", "+faststart"]}
+
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([target_url])
+
+            if expected_path.exists() and expected_path.stat().st_size > 0:
+                return expected_path
+
+            # Locate produced artifact if extension differed slightly.
+            candidates = sorted(
+                self._settings.temp_dir.glob(f"{job.id}.*"),
+                key=lambda p: p.stat().st_size,
+                reverse=True,
+            )
+            for cand in candidates:
+                if cand.suffix not in {".part", ".ytdl"} and cand.stat().st_size > 0:
+                    return cand
+            raise RuntimeError("未能生成输出文件")
+
+        result_path = await asyncio.to_thread(_download_sync)
+        if job.cancelled:
+            result_path.unlink(missing_ok=True)
+            raise _JobCancelled()
+
+        job.output_path = result_path
+        job.size = result_path.stat().st_size
+        job.progress = 100
+        job.status = "done"
+        job.message = f"准备完成 ({_format_mb(job.size)})"
+        self._notify(job)
