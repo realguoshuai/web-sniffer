@@ -58,18 +58,22 @@ img.save('SaveFlow.ico', format='ICO', sizes=[(256, 256), (128, 128), (64, 64), 
 Write-Host "[4/5] Building standalone GUI Windows app ($AppDir)..." -ForegroundColor Cyan
 Remove-Item -Recurse -Force $WorkDir, $AppDir -ErrorAction SilentlyContinue
 
+$FrontendSrc = Join-Path $PSScriptRoot "frontend"
+$IconPath = Join-Path $PSScriptRoot "SaveFlow.ico"
+$EntryPy = Join-Path $PSScriptRoot "desktop_launcher.py"
+
 & $Py -m PyInstaller `
     --noconfirm `
     --clean `
     --onedir `
     --windowed `
     --name SaveFlow `
-    --icon SaveFlow.ico `
+    --icon $IconPath `
     --distpath $DistRoot `
     --workpath $WorkDir `
     --specpath $WorkDir `
-    --add-data "frontend;frontend" `
-    --add-data "bin\ffmpeg.exe;bin" `
+    --add-data "$FrontendSrc;frontend" `
+    --add-data "$FfmpegDst;bin" `
     --collect-data playwright `
     --collect-submodules yt_dlp `
     --exclude-module IPython `
@@ -94,7 +98,10 @@ Remove-Item -Recurse -Force $WorkDir, $AppDir -ErrorAction SilentlyContinue
     --hidden-import uvicorn.protocols.websockets.auto `
     --hidden-import uvicorn.lifespan `
     --hidden-import uvicorn.lifespan.on `
-    desktop_launcher.py
+    $EntryPy
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller failed with exit code $LASTEXITCODE"
+}
 
 @"
 SaveFlow 绿色便携桌面版（Windows 免安装 · 独立软件窗口）
