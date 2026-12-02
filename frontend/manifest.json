@@ -1,0 +1,18 @@
+{
+  "name": "SaveFlow 资源嗅探",
+  "short_name": "SaveFlow",
+  "description": "网页视频与高清图片嗅探下载工具",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F2F4F8",
+  "theme_color": "#0A84FF",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

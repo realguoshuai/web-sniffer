@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="SaveFlow" />
+  <meta name="theme-color" content="#F2F4F8" />
+  <title>SaveFlow · 网页媒体嗅探</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- PIN Auth Overlay -->
+  <div id="auth-overlay" class="overlay hidden" role="dialog" aria-modal="true">
+    <div class="auth-card">
+      <img src="/icon.svg" alt="SaveFlow" class="auth-logo" />
+      <h2>SaveFlow 私有嗅探</h2>
+      <p class="muted">请输入访问口令解锁使用</p>
+      <form id="auth-form">
+        <input
+          id="pin-input"
+          type="password"
+          inputmode="text"
+          autocomplete="current-password"
+          placeholder="输入访问口令"
+          required
+        />
+        <button type="submit" class="btn btn-primary btn-full">解锁进入</button>
+      </form>
+      <p id="auth-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app" class="app-shell">
+    <header class="top-bar">
+      <div class="brand">
+        <img src="/icon.svg" alt="SaveFlow" class="brand-icon" />
+        <div>
+          <h1>SaveFlow</h1>
+          <span class="subtitle">网页视频与图片嗅探</span>
+        </div>
+      </div>
+      <button id="logout-btn" class="icon-btn hidden" title="锁定退出" aria-label="锁定退出">🔒</button>
+    </header>
+
+    <main class="content">
+      <!-- Input Card -->
+      <section class="card input-card">
+        <div class="input-row">
+          <input
+            id="url-input"
+            type="url"
+            inputmode="url"
+            placeholder="粘贴网页链接（支持含文字的分享文案）"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+          />
+          <button id="clear-btn" class="clear-btn hidden" type="button" aria-label="清空">✕</button>
+        </div>
+
+        <div class="cta-row">
+          <button id="paste-sniff-btn" class="btn btn-primary" type="button">
+            <span>📋</span> 粘贴并嗅探
+          </button>
+          <button id="sniff-btn" class="btn btn-secondary" type="button">
+            开始嗅探
+          </button>
+        </div>
+
+        <div class="options-row">
+          <label class="toggle-chip">
+            <input id="mobile-mode-toggle" type="checkbox" />
+            <span>模拟手机页面</span>
+          </label>
+          <span class="hint-text">默认桌面模式，更易抓取小众站视频流</span>
+        </div>
+      </section>
+
+      <!-- Loading State -->
+      <section id="loading-panel" class="card loading-card hidden">
+        <div class="spinner"></div>
+        <div class="loading-text">
+          <strong id="loading-title">正在深度嗅探网页资源...</strong>
+          <p class="muted">正在加载页面、穿透嵌套播放器并捕获视频流，通常耗时 4–12 秒</p>
+        </div>
+      </section>
+
+      <!-- Result Panel -->
+      <section id="result-panel" class="hidden">
+        <div class="result-meta card">
+          <div class="result-title-row">
+            <h2 id="result-page-title"></h2>
+            <span id="result-elapsed" class="badge"></span>
+          </div>
+          <p id="result-page-url" class="muted url-truncate"></p>
+          <div id="result-warnings" class="warnings hidden"></div>
+        </div>
+
+        <!-- Tabs -->
+        <div class="tabs-bar">
+          <button class="tab-btn active" data-tab="videos" type="button">
+            视频 <span id="video-count" class="count-pill">0</span>
+          </button>
+          <button class="tab-btn" data-tab="images" type="button">
+            图片 <span id="image-count" class="count-pill">0</span>
+          </button>
+        </div>
+
+        <!-- Videos List -->
+        <div id="videos-pane" class="tab-pane">
+          <div id="videos-list" class="video-list"></div>
+          <div id="videos-empty" class="empty-state hidden">
+            未检测到可提取的视频资源（可尝试切换“模拟手机页面”后重新嗅探）
+          </div>
+        </div>
+
+        <!-- Images Grid -->
+        <div id="images-pane" class="tab-pane hidden">
+          <div class="gallery-toolbar">
+            <label class="toggle-chip">
+              <input id="filter-small-toggle" type="checkbox" checked />
+              <span>仅看高清大图 (≥150px)</span>
+            </label>
+            <div class="toolbar-actions">
+              <button id="select-all-btn" class="text-btn" type="button">全选</button>
+              <button id="clear-select-btn" class="text-btn hidden" type="button">取消</button>
+            </div>
+          </div>
+          <div id="images-grid" class="image-grid"></div>
+          <div id="images-empty" class="empty-state hidden">
+            未检测到符合条件的图片
+          </div>
+        </div>
+      </section>
+
+      <!-- History Panel -->
+      <section id="history-panel" class="card history-card hidden">
+        <div class="section-head">
+          <h3>最近嗅探</h3>
+          <button id="clear-history-btn" class="text-btn danger" type="button">清空</button>
+        </div>
+        <ul id="history-list" class="history-list"></ul>
+      </section>
+    </main>
+
+    <!-- Sticky Batch Bar for Selected Images -->
+    <div id="batch-bar" class="batch-bar hidden">
+      <span id="batch-count" class="batch-count">已选 0 张</span>
+      <div class="batch-actions">
+        <button id="batch-photos-btn" class="btn btn-primary btn-sm" type="button">存到相册</button>
+        <button id="batch-zip-btn" class="btn btn-secondary btn-sm" type="button">打包 ZIP</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Media Preview Modal -->
+  <div id="preview-modal" class="overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head">
+        <span id="modal-title" class="modal-title"></span>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
