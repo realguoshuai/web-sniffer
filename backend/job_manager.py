@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import secrets
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,21 @@ from backend.sniffer import StoredMedia
 logger = logging.getLogger(__name__)
 
 VALID_JOB_KINDS = {"hls_mp4", "ytdlp_mp4", "extract_mp3", "novel_txt", "novel_epub"}
+
+
+def _resolve_ytdlp_ffmpeg_location(ffmpeg_bin: str) -> str | None:
+    """
+    Resolve ffmpeg to an absolute path for yt-dlp's `ffmpeg_location`.
+    Passing bare "ffmpeg" makes yt-dlp check `./ffmpeg` instead of `$PATH` and fail on Linux/Docker.
+    """
+    raw = (ffmpeg_bin or "").strip()
+    if not raw:
+        return None
+    cand = Path(raw)
+    if cand.exists():
+        return str(cand.resolve())
+    found = shutil.which(raw)
+    return str(Path(found).resolve()) if found else None
 
 
 class _JobCancelled(Exception):
@@ -543,9 +559,11 @@ class JobManager:
                 "noplaylist": True,
                 "outtmpl": f"{out_prefix}.%(ext)s",
                 "progress_hooks": [progress_hook],
-                "ffmpeg_location": self._settings.ffmpeg_bin,
                 "socket_timeout": 20,
             }
+            ffmpeg_loc = _resolve_ytdlp_ffmpeg_location(self._settings.ffmpeg_bin)
+            if ffmpeg_loc:
+                opts["ffmpeg_location"] = ffmpeg_loc
             if stored.headers:
                 opts["http_headers"] = dict(stored.headers)
 

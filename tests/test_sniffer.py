@@ -1054,6 +1054,55 @@ def test_shortlink_redirect_expands_before_ytdlp_probe_and_ignores_fawkes_zip(
         assert data["videos"][0]["label"] == "720p · BiliBili"
 
 
+def test_ytdlp_ffmpeg_location_resolves_bare_command_from_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+    import yt_dlp
+    from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+    import backend.job_manager as jm
+
+    fake_bin_dir = tmp_path / "fakebin"
+    fake_bin_dir.mkdir()
+    exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    fake_ffmpeg = fake_bin_dir / exe_name
+    fake_ffmpeg.write_bytes(b"")
+    if os.name != "nt":
+        fake_ffmpeg.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{fake_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    # _resolve_ytdlp_ffmpeg_location resolves bare "ffmpeg" to the absolute binary path on PATH.
+    resolved_fake = jm._resolve_ytdlp_ffmpeg_location("ffmpeg")
+    assert resolved_fake is not None
+    assert Path(resolved_fake).resolve() == fake_ffmpeg.resolve()
+
+    # Non-existent bare command returns None so yt-dlp isn't given a bogus path.
+    assert jm._resolve_ytdlp_ffmpeg_location("definitely_nonexistent_ffmpeg_xyz") is None
+
+    # Verify bare "ffmpeg" breaks yt-dlp detection, while resolved path passes path validation.
+    broken_ydl = yt_dlp.YoutubeDL({"quiet": True, "ffmpeg_location": "ffmpeg"})
+    assert FFmpegPostProcessor(broken_ydl).available is False
+
+    real_ffmpeg = None
+    try:
+        import imageio_ffmpeg
+        cand = Path(imageio_ffmpeg.get_ffmpeg_exe())
+        if cand.is_file():
+            real_ffmpeg = cand
+    except Exception:
+        pass
+    if real_ffmpeg is None:
+        sys_ff = shutil.which("ffmpeg")
+        if sys_ff and Path(sys_ff).resolve() != fake_ffmpeg.resolve():
+            real_ffmpeg = Path(sys_ff)
+    if real_ffmpeg is not None:
+        fixed_ydl = yt_dlp.YoutubeDL({"quiet": True, "ffmpeg_location": jm._resolve_ytdlp_ffmpeg_location(str(real_ffmpeg))})
+        assert FFmpegPostProcessor(fixed_ydl).available is True
+
+
+
 
 
 
