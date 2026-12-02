@@ -286,6 +286,7 @@ function renderVideos(videos) {
       <div class="video-head">
         <div class="video-name"></div>
       </div>
+      <p class="video-source-url muted url-truncate"></p>
       <div class="video-tags">${tags.join("")}</div>
       <div class="video-player-wrap hidden"></div>
       <div class="video-actions">
@@ -295,6 +296,7 @@ function renderVideos(videos) {
       </div>
     `;
     card.querySelector(".video-name").textContent = video.filename;
+    card.querySelector(".video-source-url").textContent = video.url;
 
     const previewWrap = card.querySelector(".video-player-wrap");
     const previewBtn = card.querySelector(".js-preview");
@@ -333,13 +335,40 @@ async function handleVideoPreview(video, wrap, btn) {
   try {
     await ensureHlsPrepared(video, btn);
     wrap.innerHTML = "";
+    const statusBanner = document.createElement("div");
+    statusBanner.className = "preview-status";
+    statusBanner.textContent = "正在加载视频预览...";
+
     const player = document.createElement("video");
     player.controls = true;
     player.playsInline = true;
     player.preload = "metadata";
     player.src = `/api/media/${video.id}`;
-    if (video.poster) player.poster = video.poster;
-    wrap.appendChild(player);
+
+    player.addEventListener("loadedmetadata", () => {
+      statusBanner.classList.add("hidden");
+    });
+
+    player.addEventListener("error", async () => {
+      let reason = "视频编码暂不支持浏览器直接预览，可尝试点「存到文件」下载观看";
+      try {
+        const probe = await fetch(`/api/media/${video.id}`, {
+          credentials: "same-origin",
+          headers: { Range: "bytes=0-0" },
+        });
+        if (!probe.ok) {
+          const body = await probe.json().catch(() => ({}));
+          reason = body.detail || `预览失败 (HTTP ${probe.status})`;
+        }
+      } catch {
+        reason = "网络异常，无法加载视频预览";
+      }
+      statusBanner.textContent = reason;
+      statusBanner.classList.add("error");
+      statusBanner.classList.remove("hidden");
+    });
+
+    wrap.append(player, statusBanner);
     wrap.classList.remove("hidden");
     btn.textContent = "收起";
   } catch (err) {

@@ -117,6 +117,33 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             self.wfile.write(TINY_PNG)
             return
 
+        if self.path == "/script-only":
+            html = (
+                "<!doctype html><html><head><title>脚本链接过滤测试</title></head><body>"
+                "<script>"
+                "const placeholder = 'https://example.com/fake-placeholder.mp4';"
+                "const dead = '" + f"http://127.0.0.1:{self.server.server_address[1]}/media/missing.mp4" + "';"
+                "const fakeHtml = '" + f"http://127.0.0.1:{self.server.server_address[1]}/media/not_a_video.mp4" + "';"
+                "play(" + f"'http://127.0.0.1:{self.server.server_address[1]}/media/demo.mp4');"
+                "</script>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if self.path == "/media/not_a_video.mp4":
+            body = b"<html><body>404 page wrapped in 200</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -243,3 +270,25 @@ def test_end_to_end_sniff_proxy_and_zip(tmp_path: Path, mock_site_url: str) -> N
         assert zip_resp.status_code == 200
         with zipfile.ZipFile(BytesIO(zip_resp.content)) as zf:
             assert len(zf.namelist()) == 2
+
+
+def test_script_extracted_dead_and_fake_videos_filtered(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin123"}).status_code == 200
+
+        res = client.post("/api/sniff", json={"url": f"{mock_site_url}script-only"})
+        assert res.status_code == 200, res.text
+        videos = res.json()["videos"]
+        urls = [v["url"] for v in videos]
+
+        assert "https://example.com/fake-placeholder.mp4" not in urls
+        assert f"{mock_site_url}media/missing.mp4" not in urls
+        assert f"{mock_site_url}media/not_a_video.mp4" not in urls
+        assert urls == [f"{mock_site_url}media/demo.mp4"]
+        assert videos[0]["size"] == len(FAKE_MP4)
+

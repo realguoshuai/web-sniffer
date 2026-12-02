@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+import httpx
 from playwright.async_api import Browser, Playwright, Response, Route, async_playwright
 
 from backend.config import Settings
@@ -42,9 +43,27 @@ IGNORED_IMAGE_MIME = ("svg", "x-icon", "vnd.microsoft.icon")
 FORWARD_HEADER_ALLOWLIST = ("referer", "origin", "user-agent", "cookie", "accept-language")
 
 INLINE_MEDIA_REGEX = re.compile(
-    r"""(?P<url>https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|webm|mov)(?:\?[^\s"'<>\\]*)?)""",
+    r"""(?P<url>https?://[^\s"'<>\\()\[\]{},;]+?\.(?:m3u8|mp4|webm|mov)(?:\?[^\s"'<>\\()\[\]{},;]*)?)""",
     re.IGNORECASE,
 )
+PLACEHOLDER_HOSTS = {
+    "example.com",
+    "www.example.com",
+    "example.org",
+    "example.net",
+    "yourdomain.com",
+    "domain.com",
+    "yoursite.com",
+}
+NON_MEDIA_MIME_PREFIXES = (
+    "text/html",
+    "application/xhtml",
+    "application/json",
+    "text/css",
+    "application/javascript",
+    "text/javascript",
+)
+MAX_SCRIPT_PROBES = 10
 CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)$")
 HLS_RESOLUTION_RE = re.compile(r"RESOLUTION=(\d+)x(\d+)")
 HLS_EXTINF_RE = re.compile(r"#EXTINF:([\d.]+)")
@@ -663,6 +682,9 @@ class SnifferEngine:
                         raw_url = urljoin(frame.url or final_url, match.group("url"))
                         if raw_url in captured:
                             continue
+                        host = (urlparse(raw_url).hostname or "").lower()
+                        if host in PLACEHOLDER_HOSTS or host.endswith(".example.com"):
+                            continue
                         is_hls = ".m3u8" in urlparse(raw_url).path.lower()
                         ext = _guess_extension(raw_url, "", "video", is_hls)
                         captured[raw_url] = (
@@ -704,6 +726,9 @@ class SnifferEngine:
                 raw_videos.append((meta, headers))
             else:
                 raw_images.append((meta, headers))
+
+        # Verify script/dom-extracted videos with a fast lightweight probe so dead/placeholder links are dropped.
+        raw_videos = await self._verify_unconfirmed_videos(raw_videos)
 
         # Rank videos: larger resolution / known size / network-captured first.
         raw_videos.sort(
@@ -772,3 +797,91 @@ class SnifferEngine:
             images=images,
             warnings=warnings,
         )
+
+    async def _verify_unconfirmed_videos(
+        self, candidates: list[tuple[dict[str, Any], dict[str, str]]]
+    ) -> list[tuple[dict[str, Any], dict[str, str]]]:
+        confirmed: list[tuple[dict[str, Any], dict[str, str]]] = []
+        to_probe: list[tuple[dict[str, Any], dict[str, str]]] = []
+
+        for pair in candidates:
+            if pair[0]["source"] == "network":
+                confirmed.append(pair)
+            else:
+                to_probe.append(pair)
+
+        if not to_probe:
+            return confirmed
+
+        probe_subset = to_probe[:MAX_SCRIPT_PROBES]
+        timeout = httpx.Timeout(connect=3.0, read=4.0, write=3.0, pool=3.0)
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, verify=False
+        ) as client:
+            async def probe_one(
+                pair: tuple[dict[str, Any], dict[str, str]],
+            ) -> tuple[dict[str, Any], dict[str, str]] | None:
+                meta, headers = pair
+                probe_headers = dict(headers)
+                if not meta["is_hls"]:
+                    probe_headers["Range"] = "bytes=0-1023"
+
+                current_url = meta["url"]
+                try:
+                    for _ in range(4):
+                        await validate_public_url(
+                            current_url, allow_private=self._settings.allow_private_urls
+                        )
+                        req = client.build_request("GET", current_url, headers=probe_headers)
+                        resp = await client.send(req, stream=True)
+                        if resp.status_code in {301, 302, 303, 307, 308}:
+                            location = resp.headers.get("location")
+                            await resp.aclose()
+                            if not location:
+                                return None
+                            current_url = urljoin(current_url, location)
+                            continue
+                        try:
+                            if resp.status_code >= 400:
+                                return None
+                            ct = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                            if any(ct.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES):
+                                return None
+
+                            if ct:
+                                meta["mime"] = ct
+                            if any(t in ct for t in HLS_CONTENT_TYPES):
+                                meta["is_hls"] = True
+                                meta["ext"] = "mp4"
+
+                            size = _parse_content_size(
+                                {k.lower(): v for k, v in resp.headers.items()}
+                            )
+                            if size is not None:
+                                meta["size"] = meta["size"] or size
+
+                            if meta["is_hls"]:
+                                body_bytes = await resp.aread()
+                                text = body_bytes[:65536].decode("utf-8", errors="ignore")
+                                if "#EXTM3U" not in text:
+                                    return None
+                                w, h, dur = _parse_hls_metadata(text)
+                                meta["width"] = meta["width"] or w
+                                meta["height"] = meta["height"] or h
+                                meta["duration"] = meta["duration"] or dur
+
+                            meta["url"] = current_url
+                            return (meta, headers)
+                        finally:
+                            await resp.aclose()
+                except (SSRFBlockedError, httpx.HTTPError, Exception):
+                    return None
+                return None
+
+            probed = await asyncio.gather(*(probe_one(p) for p in probe_subset))
+
+        for item in probed:
+            if item is not None:
+                confirmed.append(item)
+        return confirmed
+

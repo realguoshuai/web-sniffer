@@ -388,6 +388,23 @@ body {
   word-break: break-all;
 }
 
+.video-source-url {
+  margin: -4px 0 8px;
+  font-size: 11.5px;
+}
+
+.preview-status {
+  padding: 8px 12px;
+  font-size: 12.5px;
+  color: #e5e7eb;
+  background: #111827;
+}
+
+.preview-status.error {
+  color: #fecaca;
+  background: #7f1d1d;
+}
+
 .video-tags {
   display: flex;
   flex-wrap: wrap;
