@@ -254,6 +254,48 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if self.path == "/ebook-page":
+            html = (
+                "<!doctype html><html><head><title>电子书详情页</title></head><body>"
+                "<script>fetch('/assets/icons.ttf');</script>"
+                '<a href="/dl/9988" class="btn-download">下载 PDF (电子书)</a>'
+                '<a href="/dl/login-required" class="btn-download">需登录下载</a>'
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if self.path == "/assets/icons.ttf":
+            body = b"\x00\x01\x00\x00" + b"\x00" * 4096
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/dl/9988":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", 'attachment; filename="buffett_letters.pdf"')
+            self.send_header("Content-Length", str(len(FAKE_PDF)))
+            self.end_headers()
+            self.wfile.write(FAKE_PDF)
+            return
+
+        if self.path == "/dl/login-required":
+            body = b"<html><body>Please login to download</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -557,4 +599,27 @@ def test_novel_gbk_directory_crawl_txt_and_epub(
             assert "OEBPS/ch_0001.xhtml" in names
             assert "OEBPS/ch_0002.xhtml" in names
             assert "第1章的第一段正文内容" in zf.read("OEBPS/ch_0001.xhtml").decode("utf-8")
+
+
+def test_font_assets_ignored_and_extensionless_download_detected(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin123"}).status_code == 200
+
+        res = client.post("/api/sniff", json={"url": f"{mock_site_url}ebook-page"})
+        assert res.status_code == 200, res.text
+        files = res.json()["files"]
+        urls = [f["url"] for f in files]
+
+        assert f"{mock_site_url}assets/icons.ttf" not in urls
+        assert f"{mock_site_url}dl/login-required" not in urls
+        assert urls == [f"{mock_site_url}dl/9988"]
+        assert files[0]["filename"] == "buffett_letters.pdf"
+        assert files[0]["ext"] == "pdf"
+        assert files[0]["size"] == len(FAKE_PDF)
+
 

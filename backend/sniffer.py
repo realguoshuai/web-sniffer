@@ -71,6 +71,20 @@ FILE_MIME_PREFIXES = (
 )
 MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:[a-zA-Z0-9]{16,64}[^\s\"'<>]*", re.IGNORECASE)
 IGNORED_IMAGE_MIME = ("svg", "x-icon", "vnd.microsoft.icon")
+IGNORED_ASSET_EXTENSIONS = {
+    ".ttf", ".otf", ".woff", ".woff2", ".eot",
+    ".css", ".js", ".mjs", ".cjs", ".map", ".wasm", ".ico", ".svg",
+}
+IGNORED_ASSET_MIME_PREFIXES = (
+    "font/",
+    "application/font",
+    "application/x-font",
+    "application/vnd.ms-fontobject",
+    "application/wasm",
+    "text/css",
+    "application/javascript",
+    "text/javascript",
+)
 
 FORWARD_HEADER_ALLOWLIST = ("referer", "origin", "user-agent", "cookie", "accept-language")
 
@@ -308,7 +322,9 @@ def _classify_response(
     suffix = Path(path_lower).suffix
     mime = content_type.split(";")[0].strip().lower()
 
-    if suffix in SEGMENT_EXTENSIONS:
+    if suffix in SEGMENT_EXTENSIONS or suffix in IGNORED_ASSET_EXTENSIONS:
+        return None
+    if any(mime.startswith(bad) for bad in IGNORED_ASSET_MIME_PREFIXES):
         return None
 
     if any(t in mime for t in HLS_CONTENT_TYPES) or path_lower.endswith(".m3u8"):
@@ -400,6 +416,9 @@ DOM_EXTRACT_JS = r"""
     '.csv', '.txt', '.torrent', '.apk', '.dmg', '.exe', '.msi', '.iso'
   ];
   const AUDIO_EXTS = ['.mp3', '.m4a', '.aac', '.ogg', '.opus', '.wav', '.flac', '.wma'];
+  const ASSET_EXTS = ['.ttf', '.otf', '.woff', '.woff2', '.eot', '.css', '.js', '.mjs', '.map', '.wasm', '.ico', '.svg'];
+  const DL_PATH_RE = /\/(?:dl|download|downloads|getfile|attachment)\b/i;
+  const DL_HINT_RE = /(?:download|dlbutton|adddownloadedbook|下载)/i;
 
   const toAbs = (raw) => {
     if (!raw || typeof raw !== 'string') return null;
@@ -504,13 +523,17 @@ DOM_EXTRACT_JS = r"""
     const abs = toAbs(rawHref);
     if (!abs) continue;
     const p = pathnameOf(abs);
+    if (ASSET_EXTS.some(ext => p.endsWith(ext))) continue;
     const hasDownloadAttr = link.hasAttribute('download');
     const dlName = (link.getAttribute('download') || link.textContent || '').trim().slice(0, 80);
+    const cls = typeof link.className === 'string' ? link.className : '';
 
     if (AUDIO_EXTS.some(ext => p.endsWith(ext))) {
       audios.push({ url: abs, duration: null, name: dlName || null });
     } else if (FILE_EXTS.some(ext => p.endsWith(ext)) || hasDownloadAttr) {
       files.push({ url: abs, name: dlName || null });
+    } else if (DL_PATH_RE.test(p) || (DL_HINT_RE.test(cls) && dlName)) {
+      files.push({ url: abs, name: dlName || null, requireFileVerify: true });
     }
   }
 
@@ -1257,6 +1280,7 @@ class SnifferEngine:
                             "poster": None,
                             "source": "dom",
                             "preferred_name": pref,
+                            "require_file_verify": bool(f_item.get("requireFileVerify")),
                         },
                         frame_headers,
                     )
@@ -1530,7 +1554,12 @@ class SnifferEngine:
                                 return None
                             ct = resp.headers.get("content-type", "").split(";")[0].strip().lower()
                             cd = resp.headers.get("content-disposition", "")
-                            if any(ct.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES):
+                            final_suffix = Path(urlparse(current_url).path.lower()).suffix
+                            if final_suffix in IGNORED_ASSET_EXTENSIONS:
+                                return None
+                            if any(ct.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES) or any(
+                                ct.startswith(bad) for bad in IGNORED_ASSET_MIME_PREFIXES
+                            ):
                                 return None
 
                             if ct:
@@ -1539,10 +1568,20 @@ class SnifferEngine:
                                 meta["is_hls"] = True
                                 meta["ext"] = "mp4"
                             elif kind == "file":
+                                has_file_mime = any(ct.startswith(p) for p in FILE_MIME_PREFIXES)
+                                has_attach = "attachment" in cd.lower()
+                                has_file_ext = final_suffix in FILE_EXTENSIONS
+                                if meta.get("require_file_verify") and not (
+                                    has_file_mime or has_attach or has_file_ext
+                                ):
+                                    return None
                                 meta["ext"] = _guess_extension(current_url, ct, "file", False)
                                 cd_name = _extract_cd_filename(cd)
                                 if cd_name:
                                     meta["preferred_name"] = cd_name
+                                    cd_suffix = Path(cd_name.lower()).suffix
+                                    if cd_suffix in FILE_EXTENSIONS:
+                                        meta["ext"] = cd_suffix.lstrip(".")
 
                             size = _parse_content_size(
                                 {k.lower(): v for k, v in resp.headers.items()}
