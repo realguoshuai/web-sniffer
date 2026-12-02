@@ -86,9 +86,9 @@ web-sniffer/
 powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 ```
 
-打包完成后会默认输出到 `D:\AiExeDist\save_flow`（可用 `-DistRoot` 自定义）：
-- `D:\AiExeDist\save_flow\SaveFlow\`：绿色免安装文件夹，双击 `SaveFlow.exe` 自动找空闲本地端口（仅监听 `127.0.0.1`，免口令），并以独立无地址栏 Chrome/Edge 桌面窗口打开；
-- `D:\AiExeDist\save_flow\SaveFlow_portable.zip`：完整便携压缩包，直接复制到其他 Windows 10/11 电脑解压即可双击使用。
+打包完成后会默认输出到 `D:\Apps\save-flow`（可用 `-DistRoot` 自定义）：
+- `D:\Apps\save-flow\app\`：绿色免安装运行目录，双击 `SaveFlow.exe` 自动找空闲本地端口（仅监听 `127.0.0.1`，免口令），并以独立无地址栏 Chrome/Edge 桌面窗口打开；
+- `D:\Apps\save-flow\release\save-flow-win-x64-portable.zip`：完整便携分发包，直接复制到其他 Windows 10/11 电脑解压即可双击使用。
 
 > 便携版已内置 `ffmpeg.exe`，浏览器抓包会自动复用目标电脑系统自带的 **Chrome / Microsoft Edge** 内核，无需安装 Python，也无需额外下载 300 MB Chromium。关闭软件窗口后服务自动优雅退出，不留后台进程、不写注册表。
 

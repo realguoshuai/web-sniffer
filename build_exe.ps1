@@ -1,13 +1,15 @@
 ﻿param(
-    [string]$DistRoot = "D:\AiExeDist\save_flow"
+    [string]$DistRoot = "D:\Apps\save-flow"
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-$AppDir = Join-Path $DistRoot "SaveFlow"
+$AppDir = Join-Path $DistRoot "app"
+$ReleaseDir = Join-Path $DistRoot "release"
 $WorkDir = Join-Path $env:TEMP "save_flow_build"
-New-Item -ItemType Directory -Force -Path $DistRoot | Out-Null
+$StageDir = Join-Path $WorkDir "stage"
+New-Item -ItemType Directory -Force -Path $DistRoot, $ReleaseDir | Out-Null
 
 $Py = "C:\Users\Lenovo\AppData\Local\Programs\Python\Python312\python.exe"
 if (-not (Test-Path $Py)) {
@@ -69,7 +71,7 @@ $EntryPy = Join-Path $PSScriptRoot "desktop_launcher.py"
     --windowed `
     --name SaveFlow `
     --icon $IconPath `
-    --distpath $DistRoot `
+    --distpath $StageDir `
     --workpath $WorkDir `
     --specpath $WorkDir `
     --add-data "$FrontendSrc;frontend" `
@@ -117,14 +119,18 @@ SaveFlow 绿色便携桌面版（Windows 免安装 · 独立软件窗口）
 - 本程序仅监听本机 127.0.0.1，不会向外网暴露端口；
 - 若通过网络/微信传到其他电脑，请先右键压缩包 → 属性 → 勾选“解除锁定”后再解压；
 - 若遇到任何异常，可查看同目录下的 saveflow.log 日志文件。
-"@ | Set-Content -Encoding UTF8 (Join-Path $AppDir "使用说明.txt")
+"@ | Set-Content -Encoding UTF8 (Join-Path $StageDir "SaveFlow\使用说明.txt")
 
-Write-Host "[5/5] Creating portable zip archive ($(Join-Path $DistRoot 'SaveFlow_portable.zip'))..." -ForegroundColor Cyan
-$ZipPath = Join-Path $DistRoot "SaveFlow_portable.zip"
+Write-Host "[5/5] Installing app/ and creating release archive..." -ForegroundColor Cyan
+$ZipPath = Join-Path $ReleaseDir "save-flow-win-x64-portable.zip"
 Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue
-Compress-Archive -Path $AppDir -DestinationPath $ZipPath -CompressionLevel Optimal
+Compress-Archive -Path (Join-Path $StageDir "SaveFlow") -DestinationPath $ZipPath -CompressionLevel Optimal
+
+Remove-Item -Recurse -Force $AppDir -ErrorAction SilentlyContinue
+Copy-Item -Recurse -Force (Join-Path $StageDir "SaveFlow") $AppDir
+Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "Build completed!" -ForegroundColor Green
-Write-Host "  Portable folder: $(Resolve-Path $AppDir)"
-Write-Host "  Portable zip:    $(Resolve-Path $ZipPath) ($([math]::Round((Get-Item $ZipPath).Length / 1MB, 1)) MB)"
+Write-Host "  App folder:      $(Resolve-Path $AppDir)"
+Write-Host "  Release archive: $(Resolve-Path $ZipPath) ($([math]::Round((Get-Item $ZipPath).Length / 1MB, 1)) MB)"
