@@ -63,6 +63,15 @@ Remove-Item -Recurse -Force .\build, .\dist\SaveFlow -ErrorAction SilentlyContin
     --add-data "bin\ffmpeg.exe;bin" `
     --collect-data playwright `
     --collect-submodules yt_dlp `
+    --exclude-module IPython `
+    --exclude-module jedi `
+    --exclude-module parso `
+    --exclude-module prompt_toolkit `
+    --exclude-module patchright `
+    --exclude-module pytest `
+    --exclude-module tkinter `
+    --exclude-module matplotlib `
+    --exclude-module numpy `
     --hidden-import uvicorn.logging `
     --hidden-import uvicorn.loops `
     --hidden-import uvicorn.loops.auto `
