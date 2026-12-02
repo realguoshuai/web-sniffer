@@ -323,6 +323,118 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if self.path == "/sitemap.txt":
+            body = b"https://example.test/1.html\nhttps://example.test/2.html\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/mnovel/":
+            html = (
+                "<!doctype html><html><head><title>乱世客栈-笔趣阁</title></head><body>"
+                "<h1>乱世客栈</h1>"
+                '<a href="/sitemap.txt">SiteMap.txt</a>'
+                '<a href="/mnovel/4.html">第4章 客栈爆满</a>'
+                '<a href="/mnovel/3.html">第3章 开张</a>'
+                '<a href="/mnovel/1/">全部章节目录</a>'
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if self.path == "/mnovel/1/":
+            html = (
+                "<!doctype html><html><head><title>乱世客栈章节列表</title></head><body>"
+                "<h1>乱世客栈</h1>"
+                "<select>"
+                '<option value="/mnovel/1/">1 - 2章</option>'
+                '<option value="/mnovel/2/">3 - 4章</option>'
+                "</select>"
+                "<ul>"
+                """<li><a href="javascript:;" onclick="location.href='/mnovel/1.html'">第1章 黑店</a></li>"""
+                """<li><a href="javascript:;" onclick="location.href='/mnovel/2.html'">第2章 系统</a></li>"""
+                "</ul></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if self.path == "/mnovel/2/":
+            html = (
+                "<!doctype html><html><head><title>乱世客栈章节列表</title></head><body>"
+                "<h1>乱世客栈</h1>"
+                "<ul>"
+                """<li><a href="javascript:;" onclick="location.href='/mnovel/3.html'">第3章 开张</a></li>"""
+                """<li><a href="javascript:;" onclick="location.href='/mnovel/4.html'">第4章 客栈爆满</a></li>"""
+                "</ul></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if self.path == "/mnovel/1.html":
+            html = (
+                "<!doctype html><html><head><title>第1章 黑店</title></head><body>"
+                "<h1>第1章 黑店</h1>"
+                '<div id="content">'
+                "<p>第一章前半段精彩正文内容，少年推开客栈大门。</p>"
+                "<p>若您看到此段落，代表章节内容加载失败，请关闭浏览器的阅读模式！</p>"
+                "<p>本章未完，请点击下一章继续阅读！</p>"
+                "</div>"
+                """<a href="javascript:;" onclick="location.href='/mnovel/1_2.html'">下一章</a>"""
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if self.path == "/mnovel/1_2.html":
+            html = (
+                "<!doctype html><html><head><title>第1章 黑店</title></head><body>"
+                "<h1>第1章 黑店</h1>"
+                '<div id="content">'
+                "<p>第一章后半段完整续页正文，风雪夜归人。</p>"
+                "</div>"
+                """<a href="javascript:;" onclick="location.href='/mnovel/2.html'">下一章</a>"""
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if self.path in {"/mnovel/2.html", "/mnovel/3.html", "/mnovel/4.html"}:
+            num = self.path[-6]
+            html = (
+                f"<!doctype html><html><head><title>第{num}章</title></head><body>"
+                f"<h1>第{num}章</h1><div id='content'><p>这是第{num}章完整正文内容，用于验证分页目录抓取。</p></div>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -686,6 +798,56 @@ def test_live_probe_regressions_beacon_hls_size_cf_warning_and_article_mode(
     )
     parsed = parse_novel_directory(article_html, "https://wiki.example.org/wiki/Pride")
     assert parsed.mode == "single"
+
+
+def test_mobile_novel_paginated_toc_onclick_subpages_and_sitemap_filtered(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    import time
+
+    cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin123"}).status_code == 200
+
+        # 1. Normal sniff filters out sitemap.txt and emits a novel_hint banner.
+        sres = client.post("/api/sniff", json={"url": f"{mock_site_url}mnovel/"})
+        assert sres.status_code == 200
+        sdata = sres.json()
+        assert all("sitemap.txt" not in f["url"].lower() for f in sdata["files"])
+        assert sdata["novel_hint"] is not None
+        assert sdata["novel_hint"]["title"] == "乱世客栈"
+
+        # 2. Novel inspect follows "全部章节目录", parses onclick links, merges <option> pages.
+        ires = client.post("/api/novel/inspect", json={"url": f"{mock_site_url}mnovel/"})
+        assert ires.status_code == 200, ires.text
+        idata = ires.json()
+        assert idata["mode"] == "book"
+        assert [c["title"] for c in idata["chapters"]] == [
+            "第1章 黑店",
+            "第2章 系统",
+            "第3章 开张",
+            "第4章 客栈爆满",
+        ]
+
+        # 3. Chapter crawl stitches 1.html + 1_2.html and strips anti-reader-mode junk.
+        job = client.post(
+            "/api/novel/jobs",
+            json={"novel_id": idata["novel_id"], "start_index": 1, "end_index": 2, "format": "txt"},
+        ).json()
+        for _ in range(30):
+            dl = client.get(f"/api/jobs/{job['id']}/file?download=1")
+            if dl.status_code == 200:
+                break
+            time.sleep(0.1)
+        assert dl.status_code == 200
+        txt = dl.content.decode("utf-8")
+        assert "第一章前半段精彩正文内容" in txt
+        assert "第一章后半段完整续页正文" in txt
+        assert "代表章节内容加载失败" not in txt
+        assert "本章未完" not in txt
+
 
 
 

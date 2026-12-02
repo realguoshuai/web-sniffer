@@ -39,9 +39,23 @@ SKIP_LINK_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 JUNK_LINE_RE = re.compile(
-    r"(?:请记住本书首发域名|天才一秒记住|手机版阅读网址|笔趣阁|最快更新|无弹窗|章节错误|加入书签|投推荐票|上一章|下一章|返回目录|点击下一页继续阅读|热门推荐：|新书推荐：|版权所有)",
+    r"(?:^(?:目录|书签|书架|报错|设置|夜间|护眼|上一页|下一页|回目录)$|请记住本书首发域名|天才一秒记住|手机版阅读网址|笔趣阁|最快更新|无弹窗|章节错误|加入书签|投推荐票|上一章|下一章|返回目录|点击下一页继续阅读|热门推荐：|新书推荐：|版权所有|若您看到此段落|章节内容加载失败|请关闭浏览器的阅读模式|本章未完|请点击下一章继续阅读|请尝试点击右上角)",
     re.IGNORECASE,
 )
+ONCLICK_URL_RE = re.compile(
+    r"""(?:location\.href|window\.location(?:\.href)?|open)\s*[=(]\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+FULL_TOC_LINK_RE = re.compile(
+    r"(?:全部章节|完整目录|章节目录|全部目录|查看全部|展开全部|章节列表)",
+    re.IGNORECASE,
+)
+TOC_PAGE_OPT_RE = re.compile(
+    r"(?:第\s*\d+\s*[-~—至]\s*\d+\s*章|\d+\s*[-~—]\s*\d+\s*章|第\s*\d+\s*页)",
+    re.IGNORECASE,
+)
+MAX_TOC_PAGES = 20
+MAX_CHAPTER_SUBPAGES = 6
 CONTENT_HINT_RE = re.compile(
     r"(?:content|chapter|read|article|text|novel|booktext|post-body|entry-content|txt)",
     re.IGNORECASE,
@@ -117,12 +131,16 @@ class _PageStructureParser(HTMLParser):
         self._in_title = False
         self._in_h1 = False
         self._in_a = False
+        self._in_option = False
         self._cur_href: str | None = None
         self._cur_a_text: list[str] = []
+        self._cur_opt_val: str | None = None
+        self._cur_opt_text: list[str] = []
 
         self.page_title_parts: list[str] = []
         self.h1_parts: list[str] = []
         self.links: list[tuple[str, str]] = []
+        self.options: list[tuple[str, str]] = []
 
         # Track nested containers for content scoring.
         self._stack: list[dict] = []
@@ -144,8 +162,20 @@ class _PageStructureParser(HTMLParser):
             self._in_h1 = True
         elif t == "a":
             self._in_a = True
-            self._cur_href = attr_map.get("href", "").strip()
+            href = attr_map.get("href", "").strip()
+            if not href or href.lower().startswith("javascript:"):
+                href = attr_map.get("data-href", "").strip() or attr_map.get("data-url", "").strip()
+                if not href:
+                    onclick = attr_map.get("onclick", "")
+                    m = ONCLICK_URL_RE.search(onclick)
+                    if m:
+                        href = m.group(1).strip()
+            self._cur_href = href
             self._cur_a_text = []
+        elif t == "option":
+            self._in_option = True
+            self._cur_opt_val = attr_map.get("value", "").strip()
+            self._cur_opt_text = []
 
         if t in {"article", "main", "div", "section", "body"}:
             hint_str = f"{attr_map.get('id', '')} {attr_map.get('class', '')}"
@@ -181,6 +211,13 @@ class _PageStructureParser(HTMLParser):
             self._in_a = False
             self._cur_href = None
             self._cur_a_text = []
+        elif t == "option":
+            if self._cur_opt_val:
+                opt_text = " ".join("".join(self._cur_opt_text).split())
+                self.options.append((self._cur_opt_val, opt_text))
+            self._in_option = False
+            self._cur_opt_val = None
+            self._cur_opt_text = []
 
         if t in BLOCK_TAGS and self._stack:
             self._stack[-1]["chunks"].append("\n")
@@ -200,6 +237,9 @@ class _PageStructureParser(HTMLParser):
             return
         if self._in_title:
             self.page_title_parts.append(data)
+            return
+        if self._in_option:
+            self._cur_opt_text.append(data)
             return
         if self._in_h1:
             self.h1_parts.append(data)
@@ -236,7 +276,8 @@ def extract_clean_content(html_text: str) -> tuple[str, list[str]]:
     best_score = -1.0
     for node in parser.containers:
         total = node["text_chars"]
-        if total < 80:
+        min_chars = 15 if node["hint"] else 60
+        if total < min_chars:
             continue
         link_ratio = node["link_chars"] / max(total, 1)
         if link_ratio > 0.35:
@@ -272,7 +313,9 @@ def extract_clean_content(html_text: str) -> tuple[str, list[str]]:
     return title, paragraphs
 
 
-def parse_novel_directory(html_text: str, page_url: str) -> NovelInspectResult:
+def parse_novel_directory(
+    html_text: str, page_url: str, *, min_pattern_chapters: int = 3
+) -> NovelInspectResult:
     """Inspect a webpage to determine whether it is a multi-chapter TOC or a single article."""
     parser = _PageStructureParser()
     parser.feed(html_text)
@@ -327,7 +370,7 @@ def parse_novel_directory(html_text: str, page_url: str) -> NovelInspectResult:
         largest_cluster = max(by_dir.values(), key=len)
 
     chosen: list[tuple[str, str]] = []
-    if len(pattern_matches) >= 3:
+    if len(pattern_matches) >= min_pattern_chapters:
         chosen = pattern_matches
     elif len(largest_cluster) >= 8 and prose_chars < 1200:
         chosen = largest_cluster
@@ -386,6 +429,96 @@ async def fetch_html_safe(
     raise RuntimeError("页面重定向次数过多")
 
 
+def _find_full_toc_url(html_text: str, page_url: str) -> str | None:
+    parser = _PageStructureParser()
+    parser.feed(html_text)
+    parser.close()
+    base_host = (urlparse(page_url).hostname or "").lower()
+    for href, text in parser.links:
+        if not href or href.startswith(("#", "javascript:")):
+            continue
+        if FULL_TOC_LINK_RE.search(text):
+            abs_url = urljoin(page_url, href)
+            parsed = urlparse(abs_url)
+            if (
+                parsed.scheme.lower() in {"http", "https"}
+                and (parsed.hostname or "").lower() == base_host
+                and abs_url.rstrip("/") != page_url.rstrip("/")
+            ):
+                return abs_url
+    return None
+
+
+def _find_toc_pagination_urls(html_text: str, page_url: str) -> list[str]:
+    parser = _PageStructureParser()
+    parser.feed(html_text)
+    parser.close()
+    base_host = (urlparse(page_url).hostname or "").lower()
+    urls: list[str] = []
+    seen: set[str] = set()
+    for val, text in parser.options:
+        if not val or val.startswith(("#", "javascript:")):
+            continue
+        if not TOC_PAGE_OPT_RE.search(text) and not re.search(r"/\d+/?$", val):
+            continue
+        abs_url = urljoin(page_url, val)
+        parsed = urlparse(abs_url)
+        if parsed.scheme.lower() not in {"http", "https"}:
+            continue
+        if (parsed.hostname or "").lower() != base_host:
+            continue
+        if abs_url not in seen:
+            seen.add(abs_url)
+            urls.append(abs_url)
+        if len(urls) >= MAX_TOC_PAGES:
+            break
+    return urls
+
+
+def _find_next_subpage_url(html_text: str, current_url: str, base_stem: str, base_ext: str) -> str | None:
+    """Detect intra-chapter pagination links like /1.html -> /1_2.html -> /1_3.html."""
+    parser = _PageStructureParser()
+    parser.feed(html_text)
+    parser.close()
+    cur_parsed = urlparse(current_url)
+    base_host = (cur_parsed.hostname or "").lower()
+    base_dir = str(Path(cur_parsed.path).parent)
+    sub_re = re.compile(rf"^{re.escape(base_stem)}[_-](\d+){re.escape(base_ext)}$", re.IGNORECASE)
+
+    # Determine current subpage number (1 for base chapter URL, N for stem_N).
+    cur_name = Path(cur_parsed.path).name
+    m_cur = sub_re.match(cur_name)
+    cur_num = int(m_cur.group(1)) if m_cur else 1
+
+    for href, _ in parser.links:
+        if not href or href.startswith(("#", "javascript:")):
+            continue
+        abs_url = urljoin(current_url, href)
+        p = urlparse(abs_url)
+        if (p.hostname or "").lower() != base_host:
+            continue
+        if str(Path(p.path).parent) != base_dir:
+            continue
+        m_next = sub_re.match(Path(p.path).name)
+        if m_next and int(m_next.group(1)) == cur_num + 1:
+            return abs_url
+    return None
+
+
+def detect_novel_hint(html_text: str, page_url: str) -> dict | None:
+    """Fast zero-network check during normal sniff to suggest novel packaging to user."""
+    res = parse_novel_directory(html_text, page_url)
+    has_full_toc = _find_full_toc_url(html_text, page_url) is not None
+    if res.mode == "book" or has_full_toc:
+        return {
+            "title": res.title,
+            "chapter_count": len(res.chapters),
+            "has_more_pages": has_full_toc,
+            "url": page_url,
+        }
+    return None
+
+
 async def inspect_novel_url(
     url: str,
     *,
@@ -405,7 +538,71 @@ async def inspect_novel_url(
         final_url, html_text = await fetch_html_safe(
             client, url, headers=headers, allow_private=allow_private
         )
-    return parse_novel_directory(html_text, final_url)
+        initial = parse_novel_directory(html_text, final_url)
+
+        # Follow explicit "全部章节目录" link on mobile book intro pages.
+        toc_url = final_url
+        toc_html = html_text
+        if len(initial.chapters) < 30:
+            full_toc = _find_full_toc_url(html_text, final_url)
+            if full_toc:
+                try:
+                    toc_url, toc_html = await fetch_html_safe(
+                        client, full_toc, headers=headers, allow_private=allow_private
+                    )
+                    followed = parse_novel_directory(toc_html, toc_url)
+                    if followed.mode == "book" and len(followed.chapters) >= len(initial.chapters):
+                        initial = NovelInspectResult(
+                            mode="book",
+                            title=initial.title or followed.title,
+                            page_url=toc_url,
+                            chapters=followed.chapters,
+                        )
+                except Exception:
+                    pass
+
+        # Merge paginated TOC pages (<option value="...">1 - 100章</option> etc.).
+        page_urls = _find_toc_pagination_urls(toc_html, toc_url)
+        if len(page_urls) >= 2:
+            sem = asyncio.Semaphore(4)
+
+            async def fetch_toc_page(p_url: str) -> list[ChapterLink]:
+                if p_url.rstrip("/") == toc_url.rstrip("/"):
+                    parsed_cur = parse_novel_directory(
+                        toc_html, toc_url, min_pattern_chapters=1
+                    )
+                    return parsed_cur.chapters if parsed_cur.mode == "book" else []
+                async with sem:
+                    try:
+                        resolved_u, p_html = await fetch_html_safe(
+                            client, p_url, headers=headers, allow_private=allow_private
+                        )
+                        parsed_p = parse_novel_directory(
+                            p_html, resolved_u, min_pattern_chapters=1
+                        )
+                        return parsed_p.chapters if parsed_p.mode == "book" else []
+                    except Exception:
+                        return []
+
+            page_lists = await asyncio.gather(*(fetch_toc_page(u) for u in page_urls))
+            merged: list[ChapterLink] = []
+            seen_ch: set[str] = set()
+            for ch_list in page_lists:
+                for ch in ch_list:
+                    if ch.url not in seen_ch:
+                        seen_ch.add(ch.url)
+                        merged.append(
+                            ChapterLink(index=len(merged) + 1, title=ch.title, url=ch.url)
+                        )
+            if len(merged) >= len(initial.chapters):
+                return NovelInspectResult(
+                    mode="book",
+                    title=initial.title,
+                    page_url=toc_url,
+                    chapters=merged,
+                )
+
+    return initial
 
 
 async def crawl_novel_chapters(
@@ -417,14 +614,15 @@ async def crawl_novel_chapters(
     on_progress: Callable[[int, int, str], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
 ) -> list[tuple[str, list[str]]]:
-    """Fetch selected chapters politely with small concurrency and progress callbacks."""
+    """Fetch selected chapters politely, automatically stitching intra-chapter subpages (_2, _3...)."""
     if len(chapters) > MAX_NOVEL_CHAPTERS:
         raise ValueError(f"单次最多打包 {MAX_NOVEL_CHAPTERS} 章，请分批选择范围")
 
     headers = {
         "User-Agent": DEFAULT_UA,
         "Referer": referer,
-        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
     if custom_cookie:
         headers["Cookie"] = custom_cookie
@@ -442,11 +640,35 @@ async def crawl_novel_chapters(
                 if is_cancelled and is_cancelled():
                     return
                 try:
-                    _, body_html = await fetch_html_safe(
+                    cur_url, body_html = await fetch_html_safe(
                         client, ch.url, headers=headers, allow_private=allow_private
                     )
                     extracted_title, paras = extract_clean_content(body_html)
                     final_title = ch.title or extracted_title
+
+                    # Stitch intra-chapter subpages (e.g. 1.html -> 1_2.html -> 1_3.html).
+                    p_obj = Path(urlparse(cur_url).path)
+                    base_stem = re.sub(r"[_-]\d+$", "", p_obj.stem)
+                    base_ext = p_obj.suffix
+                    visited_sub = {cur_url}
+                    for _ in range(MAX_CHAPTER_SUBPAGES):
+                        if is_cancelled and is_cancelled():
+                            break
+                        next_sub = _find_next_subpage_url(body_html, cur_url, base_stem, base_ext)
+                        if not next_sub or next_sub in visited_sub:
+                            break
+                        visited_sub.add(next_sub)
+                        try:
+                            cur_url, body_html = await fetch_html_safe(
+                                client, next_sub, headers=headers, allow_private=allow_private
+                            )
+                            _, sub_paras = extract_clean_content(body_html)
+                            for sp in sub_paras:
+                                if not paras or paras[-1] != sp:
+                                    paras.append(sp)
+                        except Exception:
+                            break
+
                     results[pos] = (final_title, paras or ["（本章未能提取到正文内容）"])
                 except Exception as exc:
                     results[pos] = (ch.title, [f"（本章抓取失败：{exc}）"])

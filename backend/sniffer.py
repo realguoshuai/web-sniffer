@@ -14,6 +14,7 @@ import httpx
 from playwright.async_api import Browser, Playwright, Response, Route, async_playwright
 
 from backend.config import Settings
+from backend.novel_engine import detect_novel_hint
 from backend.security import SSRFBlockedError, validate_public_url
 from backend.ytdlp_engine import probe_with_ytdlp
 
@@ -109,6 +110,10 @@ NON_MEDIA_MIME_PREFIXES = (
     "application/javascript",
     "text/javascript",
 )
+IGNORED_SEO_TXT_RE = re.compile(
+    r"/(?:robots|ads|app-ads|humans|security|sitemap[\w-]*|chaptermap[\w-]*|newsmap[\w-]*)\.txt$",
+    re.IGNORECASE,
+)
 IGNORED_TRACKING_PATH_RE = re.compile(
     r"/(?:beacon|collect|telemetry|analytics|pixel|ping|metrics|track|event|log)(?:/|$|\.)",
     re.IGNORECASE,
@@ -190,6 +195,7 @@ class SniffResult:
     images: list[MediaItem]
     files: list[MediaItem]
     warnings: list[str] = field(default_factory=list)
+    novel_hint: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -201,6 +207,7 @@ class SniffResult:
             "images": [i.to_dict() for i in self.images],
             "files": [f.to_dict() for f in self.files],
             "warnings": self.warnings,
+            "novel_hint": self.novel_hint,
         }
 
 
@@ -339,6 +346,8 @@ def _classify_response(
     if any(mime.startswith(bad) for bad in IGNORED_ASSET_MIME_PREFIXES):
         return None
     if any(mime.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES):
+        return None
+    if IGNORED_SEO_TXT_RE.search(path_lower):
         return None
     if IGNORED_TRACKING_PATH_RE.search(path_lower) and "attachment" not in content_disposition.lower():
         return None
@@ -1166,6 +1175,13 @@ class SnifferEngine:
                     "目标网站启用了人机验证/反爬拦截（如 Cloudflare），自动嗅探无法绕过；如为自己已登录站点可尝试填入 Cookie。"
                 )
 
+            novel_hint: dict[str, Any] | None = None
+            try:
+                main_html = await page.content()
+                novel_hint = detect_novel_hint(main_html, final_url)
+            except Exception:
+                novel_hint = None
+
             default_headers: dict[str, str] = {"Referer": final_url, "User-Agent": ua}
             if custom_cookie:
                 default_headers["Cookie"] = custom_cookie
@@ -1295,6 +1311,8 @@ class SnifferEngine:
                             },
                             {},
                         )
+                        continue
+                    if IGNORED_SEO_TXT_RE.search(urlparse(f_url).path.lower()):
                         continue
                     ext = _guess_extension(f_url, "", "file", False)
                     url_basename = unquote(Path(urlparse(f_url).path).name)
@@ -1544,6 +1562,7 @@ class SnifferEngine:
             images=images,
             files=files,
             warnings=warnings,
+            novel_hint=novel_hint,
         )
 
     async def _verify_unconfirmed(

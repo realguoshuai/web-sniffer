@@ -38,6 +38,9 @@ const els = {
   resultElapsed: document.getElementById("result-elapsed"),
   resultPageUrl: document.getElementById("result-page-url"),
   resultWarnings: document.getElementById("result-warnings"),
+  novelHintBanner: document.getElementById("novel-hint-banner"),
+  novelHintText: document.getElementById("novel-hint-text"),
+  novelHintBtn: document.getElementById("novel-hint-btn"),
   videoCount: document.getElementById("video-count"),
   audioCount: document.getElementById("audio-count"),
   imageCount: document.getElementById("image-count"),
@@ -316,6 +319,16 @@ function renderResult() {
     els.resultWarnings.classList.remove("hidden");
   } else {
     els.resultWarnings.classList.add("hidden");
+  }
+
+  if (res.novel_hint) {
+    const h = res.novel_hint;
+    els.novelHintText.textContent = h.has_more_pages
+      ? `📚 检测到连载小说《${h.title}》（支持自动抓取完整分页目录）`
+      : `📚 检测到连载小说《${h.title}》（约 ${h.chapter_count} 章）`;
+    els.novelHintBanner.classList.remove("hidden");
+  } else {
+    els.novelHintBanner.classList.add("hidden");
   }
 
   els.videoCount.textContent = String(res.videos.length);
@@ -1365,6 +1378,7 @@ els.pasteSniffBtn.addEventListener("click", async () => {
 
 els.sniffBtn.addEventListener("click", () => runSniff());
 els.novelBtn.addEventListener("click", () => runNovelInspect());
+els.novelHintBtn.addEventListener("click", () => runNovelInspect());
 els.screenshotBtn.addEventListener("click", () => runScreenshot());
 
 els.novelModalClose.addEventListener("click", closeNovelModal);

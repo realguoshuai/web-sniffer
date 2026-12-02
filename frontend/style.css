@@ -433,6 +433,21 @@ body {
   font-size: 12.5px;
 }
 
+.novel-hint-banner {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(10, 132, 255, 0.09);
+  border: 1px solid rgba(10, 132, 255, 0.2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--primary-dark);
+}
+
 /* 4-Tab Bar */
 .tabs-bar {
   display: grid;
