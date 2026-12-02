@@ -1,5 +1,13 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param(
+    [string]$DistRoot = "D:\AiExeDist\save_flow"
+)
+
+$ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+
+$AppDir = Join-Path $DistRoot "SaveFlow"
+$WorkDir = Join-Path $env:TEMP "save_flow_build"
+New-Item -ItemType Directory -Force -Path $DistRoot | Out-Null
 
 $Py = "C:\Users\Lenovo\AppData\Local\Programs\Python\Python312\python.exe"
 if (-not (Test-Path $Py)) {
@@ -47,8 +55,8 @@ d.line([(72, 174), (72, 192), (184, 192), (184, 174)], fill=(255, 255, 255, 255)
 img.save('SaveFlow.ico', format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
 "@
 
-Write-Host "[4/5] Building standalone GUI Windows app (dist\SaveFlow)..." -ForegroundColor Cyan
-Remove-Item -Recurse -Force .\build, .\dist\SaveFlow -ErrorAction SilentlyContinue
+Write-Host "[4/5] Building standalone GUI Windows app ($AppDir)..." -ForegroundColor Cyan
+Remove-Item -Recurse -Force $WorkDir, $AppDir -ErrorAction SilentlyContinue
 
 & $Py -m PyInstaller `
     --noconfirm `
@@ -57,6 +65,9 @@ Remove-Item -Recurse -Force .\build, .\dist\SaveFlow -ErrorAction SilentlyContin
     --windowed `
     --name SaveFlow `
     --icon SaveFlow.ico `
+    --distpath $DistRoot `
+    --workpath $WorkDir `
+    --specpath $WorkDir `
     --add-data "frontend;frontend" `
     --add-data "bin\ffmpeg.exe;bin" `
     --collect-data playwright `
@@ -99,14 +110,14 @@ SaveFlow 绿色便携桌面版（Windows 免安装 · 独立软件窗口）
 - 本程序仅监听本机 127.0.0.1，不会向外网暴露端口；
 - 若通过网络/微信传到其他电脑，请先右键压缩包 → 属性 → 勾选“解除锁定”后再解压；
 - 若遇到任何异常，可查看同目录下的 saveflow.log 日志文件。
-"@ | Set-Content -Encoding UTF8 ".\dist\SaveFlow\使用说明.txt"
+"@ | Set-Content -Encoding UTF8 (Join-Path $AppDir "使用说明.txt")
 
-Write-Host "[5/5] Creating portable zip archive (dist\SaveFlow-Windows-Portable.zip)..." -ForegroundColor Cyan
-$ZipPath = ".\dist\SaveFlow-Windows-Portable.zip"
+Write-Host "[5/5] Creating portable zip archive ($(Join-Path $DistRoot 'SaveFlow_portable.zip'))..." -ForegroundColor Cyan
+$ZipPath = Join-Path $DistRoot "SaveFlow_portable.zip"
 Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue
-Compress-Archive -Path ".\dist\SaveFlow" -DestinationPath $ZipPath -CompressionLevel Optimal
+Compress-Archive -Path $AppDir -DestinationPath $ZipPath -CompressionLevel Optimal
 
 Write-Host ""
 Write-Host "Build completed!" -ForegroundColor Green
-Write-Host "  Portable folder: $(Resolve-Path '.\dist\SaveFlow')"
+Write-Host "  Portable folder: $(Resolve-Path $AppDir)"
 Write-Host "  Portable zip:    $(Resolve-Path $ZipPath) ($([math]::Round((Get-Item $ZipPath).Length / 1MB, 1)) MB)"

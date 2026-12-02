@@ -55,7 +55,7 @@ web-sniffer/
 │   ├── manifest.json      # PWA 清单
 │   └── icon.svg           # 矢量桌面图标
 ├── tests/
-│   └── test_sniffer.py    # 21 项端到端与安全自动化测试
+│   └── test_sniffer.py    # 23 项端到端与安全自动化测试
 ├── desktop_launcher.py    # Windows 桌面便携版启动器（免口令、独立窗口）
 ├── build_exe.ps1          # Windows 绿色便携版一键打包脚本（内置 FFmpeg）
 ├── Dockerfile             # 云端容器镜像（内置 Chromium + FFmpeg）
@@ -86,11 +86,11 @@ web-sniffer/
 powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 ```
 
-打包完成后会生成：
-- `dist\SaveFlow\`：绿色免安装文件夹，双击 `SaveFlow.exe` 自动找空闲本地端口（仅监听 `127.0.0.1`，免口令），并以独立无地址栏 Edge/Chrome 桌面窗口打开；
-- `dist\SaveFlow-Windows-Portable.zip`：完整便携压缩包，直接复制到其他 Windows 10/11 电脑解压即可双击使用。
+打包完成后会默认输出到 `D:\AiExeDist\save_flow`（可用 `-DistRoot` 自定义）：
+- `D:\AiExeDist\save_flow\SaveFlow\`：绿色免安装文件夹，双击 `SaveFlow.exe` 自动找空闲本地端口（仅监听 `127.0.0.1`，免口令），并以独立无地址栏 Chrome/Edge 桌面窗口打开；
+- `D:\AiExeDist\save_flow\SaveFlow_portable.zip`：完整便携压缩包，直接复制到其他 Windows 10/11 电脑解压即可双击使用。
 
-> 便携版已内置 `ffmpeg.exe`，浏览器抓包会自动复用目标电脑系统自带的 **Microsoft Edge / Chrome** 内核，无需安装 Python，也无需额外下载 300 MB Chromium。关闭黑色状态窗口即彻底退出，不留后台进程、不写注册表。
+> 便携版已内置 `ffmpeg.exe`，浏览器抓包会自动复用目标电脑系统自带的 **Chrome / Microsoft Edge** 内核，无需安装 Python，也无需额外下载 300 MB Chromium。关闭软件窗口后服务自动优雅退出，不留后台进程、不写注册表。
 
 ---
 
@@ -100,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 pip install -r requirements.txt pytest
 playwright install chromium
 
-# 运行全部 21 项自动化测试
+# 运行全部 23 项自动化测试
 pytest -v
 
 # 纯本地单机启动（仅绑定 127.0.0.1）
