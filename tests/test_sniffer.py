@@ -102,11 +102,16 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             range_hdr = self.headers.get("Range")
-            if range_hdr and range_hdr.startswith("bytes=0-15"):
-                part = FAKE_MP4[:16]
+            if range_hdr and range_hdr.startswith("bytes="):
+                spec = range_hdr[len("bytes="):].split(",")[0].strip()
+                start_s, end_s = spec.split("-", 1)
+                start = int(start_s) if start_s else 0
+                end = int(end_s) if end_s else len(FAKE_MP4) - 1
+                end = min(end, len(FAKE_MP4) - 1)
+                part = FAKE_MP4[start : end + 1]
                 self.send_response(206)
                 self.send_header("Content-Type", "video/mp4")
-                self.send_header("Content-Range", f"bytes 0-15/{len(FAKE_MP4)}")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(FAKE_MP4)}")
                 self.send_header("Content-Length", str(len(part)))
                 self.end_headers()
                 self.wfile.write(part)
@@ -1152,6 +1157,65 @@ def test_ytdlp_bitrate_size_estimation_when_filesize_missing() -> None:
     assert len(res.videos) == 1
     assert res.videos[0].size == int((2400 * 1000 / 8) * 600)  # 180 MB
     assert res.videos[0].size_estimated is True
+
+
+def test_range_requests_on_media_and_job_files(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    import time
+
+    cfg = Settings(access_pin="pin-range-2026", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin-range-2026"}).status_code == 200
+
+        # 1) Proxied media Range probe (0-0) & slice (4-15)
+        sniff = client.post("/api/sniff", json={"url": mock_site_url})
+        assert sniff.status_code == 200
+        mp4_item = next(v for v in sniff.json()["videos"] if v["url"].endswith("/media/demo.mp4"))
+
+        probe = client.get(f"/api/media/{mp4_item['id']}", headers={"Range": "bytes=0-0"})
+        assert probe.status_code == 206
+        assert probe.headers.get("content-range") == f"bytes 0-0/{len(FAKE_MP4)}"
+        assert probe.content == FAKE_MP4[:1]
+
+        chunk = client.get(f"/api/media/{mp4_item['id']}", headers={"Range": "bytes=4-15"})
+        assert chunk.status_code == 206
+        assert chunk.headers.get("content-range") == f"bytes 4-15/{len(FAKE_MP4)}"
+        assert chunk.content == FAKE_MP4[4:16]
+
+        # 2) Completed job FileResponse Range probe (0-0) & slice (4-15)
+        insp = client.post("/api/novel/inspect", json={"url": f"{mock_site_url}novel/"})
+        assert insp.status_code == 200
+        novel_id = insp.json()["novel_id"]
+        txt_job = client.post(
+            "/api/novel/jobs",
+            json={"novel_id": novel_id, "start_index": 1, "end_index": 2, "format": "txt"},
+        ).json()
+        full_bytes = b""
+        for _ in range(30):
+            r = client.get(f"/api/jobs/{txt_job['id']}/file")
+            if r.status_code == 200:
+                full_bytes = r.content
+                break
+            time.sleep(0.1)
+        assert len(full_bytes) > 20
+
+        jprobe = client.get(
+            f"/api/jobs/{txt_job['id']}/file", headers={"Range": "bytes=0-0"}
+        )
+        assert jprobe.status_code == 206
+        assert jprobe.headers.get("content-range") == f"bytes 0-0/{len(full_bytes)}"
+        assert jprobe.content == full_bytes[:1]
+
+        jchunk = client.get(
+            f"/api/jobs/{txt_job['id']}/file", headers={"Range": "bytes=4-15"}
+        )
+        assert jchunk.status_code == 206
+        assert jchunk.headers.get("content-range") == f"bytes 4-15/{len(full_bytes)}"
+        assert jchunk.content == full_bytes[4:16]
+
 
 
 

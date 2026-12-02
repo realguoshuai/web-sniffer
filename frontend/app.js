@@ -5,6 +5,10 @@ const PHOTO_SHARE_WARN_BYTES = 200 * 1024 * 1024;
 const INLINE_FILE_PROGRESS_LIMIT_BYTES = 150 * 1024 * 1024;
 const FILE_BANDWIDTH_WARN_BYTES = 200 * 1024 * 1024;
 const MAX_BATCH_SHARE_IMAGES = 20;
+const RANGE_CONCURRENCY = 6;
+const RANGE_CHUNK_BYTES = 2 * 1024 * 1024;
+const RANGE_MIN_PARALLEL_BYTES = 4 * 1024 * 1024;
+const RANGE_CHUNK_RETRIES = 2;
 
 const SVG = {
   check: `<svg class="svg-ico-xs" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>`,
@@ -712,7 +716,106 @@ async function handleExtractMp3(item, btn, progressBox) {
   }
 }
 
-async function fetchUrlAsFile(url, filename, fallbackMime, onProgress, progressBox = null) {
+function formatSpeed(bytesPerSec) {
+  if (!bytesPerSec || bytesPerSec <= 0) return "";
+  if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (bytesPerSec >= 1024) return `${Math.round(bytesPerSec / 1024)} KB/s`;
+  return `${Math.round(bytesPerSec)} B/s`;
+}
+
+function createSpeedMeter() {
+  const start = performance.now();
+  const samples = [{ t: start, b: 0 }];
+  return {
+    update(loaded) {
+      const now = performance.now();
+      samples.push({ t: now, b: loaded });
+      const cutoff = now - 2500;
+      while (samples.length > 2 && samples[1].t < cutoff) {
+        samples.shift();
+      }
+      const oldest = samples[0];
+      const dt = (now - oldest.t) / 1000;
+      return dt >= 0.15 ? Math.max(0, (loaded - oldest.b) / dt) : 0;
+    },
+    average(loaded) {
+      const dt = (performance.now() - start) / 1000;
+      return dt >= 0.05 ? Math.max(0, loaded / dt) : 0;
+    },
+  };
+}
+
+function parseTotalFromContentRange(headerVal) {
+  if (!headerVal) return 0;
+  const m = headerVal.match(/bytes\s+\d+-\d+\/(\d+)/i);
+  return m ? Number(m[1]) : 0;
+}
+
+async function readSingleStreamToFile(
+  res,
+  { filename, fallbackMime, maxBytes, onProgress, paintProgress, controller, speedMeter }
+) {
+  const total = Number(res.headers.get("content-length") || 0);
+  if (maxBytes > 0 && total > maxBytes) {
+    controller.abort();
+    const err = new Error("TOO_LARGE_FOR_RAM");
+    err.actualSize = total;
+    throw err;
+  }
+
+  const contentType = res.headers.get("content-type")?.split(";")[0].trim() || fallbackMime;
+  if (!res.body) {
+    const blob = await res.blob();
+    paintProgress(blob.size, blob.size || total, speedMeter.average(blob.size), true);
+    return new File([blob], filename, { type: contentType });
+  }
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  let lastPaint = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    if (maxBytes > 0 && loaded > maxBytes) {
+      controller.abort();
+      const err = new Error("TOO_LARGE_FOR_RAM");
+      err.actualSize = loaded;
+      throw err;
+    }
+    const now = performance.now();
+    if (now - lastPaint >= 120) {
+      lastPaint = now;
+      const spd = speedMeter.update(loaded);
+      if (total > 0 && onProgress) {
+        onProgress(Math.min(99, Math.round((loaded / total) * 100)));
+      }
+      paintProgress(loaded, total, spd, false);
+    }
+  }
+
+  paintProgress(loaded, total || loaded, speedMeter.average(loaded), true);
+  // Construct File directly from chunks and clear array immediately to avoid extra Blob memory copy.
+  const file = new File(chunks, filename, { type: contentType });
+  chunks.length = 0;
+  return file;
+}
+
+async function downloadFileWithConcurrency(
+  url,
+  {
+    filename,
+    fallbackMime,
+    onProgress = null,
+    progressBox = null,
+    labelPrefix = "下载中",
+    maxBytes = 0,
+    knownSize = 0,
+  }
+) {
   const controller = new AbortController();
   let msgEl = null;
   let fillEl = null;
@@ -721,7 +824,7 @@ async function fetchUrlAsFile(url, filename, fallbackMime, onProgress, progressB
     progressBox.classList.remove("hidden");
     progressBox.innerHTML = `
       <div class="job-progress-head">
-        <span class="js-job-msg">正在拉取文件到内存...</span>
+        <span class="js-job-msg">正在连接下载...</span>
         <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
       </div>
       <div class="job-progress-track">
@@ -733,58 +836,225 @@ async function fetchUrlAsFile(url, filename, fallbackMime, onProgress, progressB
     progressBox.querySelector(".js-job-cancel").addEventListener("click", () => controller.abort());
   }
 
-  const res = await fetch(url, { credentials: "same-origin", signal: controller.signal });
-  if (res.status === 401) {
-    showAuthLock();
-    throw new Error("需要重新验证口令");
-  }
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `下载失败 (${res.status})`);
-  }
-
-  const total = Number(res.headers.get("content-length") || 0);
-  const contentType = res.headers.get("content-type")?.split(";")[0].trim() || fallbackMime;
-
-  if (!res.body) {
-    const blob = await res.blob();
-    return new File([blob], filename, { type: contentType });
-  }
-
-  const reader = res.body.getReader();
-  const chunks = [];
-  let loaded = 0;
+  const speedMeter = createSpeedMeter();
   let lastPaint = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
+
+  const paintProgress = (loaded, total, bytesPerSec, done = false, threads = 1) => {
+    if (!msgEl || !fillEl) return;
+    const speedText = formatSpeed(bytesPerSec);
+    const speedSuffix = speedText ? ` · ${speedText}` : "";
+    if (done) {
+      fillEl.classList.remove("indeterminate");
+      fillEl.style.width = "100%";
+      msgEl.textContent = `${labelPrefix}完成 (${formatBytes(loaded)})${speedSuffix}`;
+      return;
+    }
+    const modeTag = threads > 1 ? ` · ${threads}线程` : "";
+    if (total > 0) {
+      const pct = Math.min(99, Math.round((loaded / total) * 100));
+      fillEl.classList.remove("indeterminate");
+      fillEl.style.width = `${pct}%`;
+      msgEl.textContent = `${labelPrefix} ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}${speedSuffix}${modeTag}`;
+    } else {
+      msgEl.textContent = `${labelPrefix} · 已接收 ${formatBytes(loaded)}${speedSuffix}`;
+    }
+  };
+
+  const checkResStatus = async (res) => {
+    if (res.status === 401) {
+      showAuthLock();
+      throw new Error("需要重新验证口令");
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `下载失败 (${res.status})`);
+    }
+  };
+
+  const runSingleStream = async (existingRes = null) => {
+    const res =
+      existingRes || (await fetch(url, { credentials: "same-origin", signal: controller.signal }));
+    if (!existingRes) await checkResStatus(res);
+    return readSingleStreamToFile(res, {
+      filename,
+      fallbackMime,
+      maxBytes,
+      onProgress,
+      paintProgress,
+      controller,
+      speedMeter,
+    });
+  };
+
+  // Skip Range probe for files already known to be smaller than the parallel threshold.
+  if (knownSize > 0 && knownSize < RANGE_MIN_PARALLEL_BYTES) {
+    return runSingleStream();
+  }
+
+  // Probe server Range capability & exact file size with a 1-byte Range request.
+  const probeRes = await fetch(url, {
+    credentials: "same-origin",
+    headers: { Range: "bytes=0-0" },
+    signal: controller.signal,
+  });
+  await checkResStatus(probeRes);
+
+  // If server ignored Range and returned 200 OK, stream this response directly without a second request.
+  if (probeRes.status !== 206) {
+    return runSingleStream(probeRes);
+  }
+
+  const total = parseTotalFromContentRange(probeRes.headers.get("content-range"));
+  const contentType = probeRes.headers.get("content-type")?.split(";")[0].trim() || fallbackMime;
+  // Drain the 1-byte probe body so the HTTP keep-alive / H2 stream closes cleanly.
+  await probeRes.arrayBuffer().catch(() => {});
+
+  if (maxBytes > 0 && total > maxBytes) {
+    const err = new Error("TOO_LARGE_FOR_RAM");
+    err.actualSize = total;
+    throw err;
+  }
+
+  if (!total || total < RANGE_MIN_PARALLEL_BYTES) {
+    return runSingleStream();
+  }
+
+  // Build 2 MB Range chunk descriptors and fetch with 6 concurrent workers.
+  const chunkSpecs = [];
+  for (let start = 0; start < total; start += RANGE_CHUNK_BYTES) {
+    const end = Math.min(total - 1, start + RANGE_CHUNK_BYTES - 1);
+    chunkSpecs.push({ start, end });
+  }
+
+  const parts = new Array(chunkSpecs.length);
+  const workerCount = Math.min(RANGE_CONCURRENCY, chunkSpecs.length);
+  const parallelCtrl = new AbortController();
+  const onParentAbort = () => parallelCtrl.abort();
+  controller.signal.addEventListener("abort", onParentAbort, { once: true });
+
+  let nextIdx = 0;
+  let loaded = 0;
+  let fallbackSingle = false;
+
+  const paintParallel = () => {
     const now = performance.now();
-    if (now - lastPaint >= 120) {
-      lastPaint = now;
-      if (total > 0) {
-        const pct = Math.min(99, Math.round((loaded / total) * 100));
-        if (onProgress) onProgress(pct);
-        if (msgEl && fillEl) {
-          fillEl.classList.remove("indeterminate");
-          fillEl.style.width = `${pct}%`;
-          msgEl.textContent = `拉取到相册 ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}`;
+    if (now - lastPaint < 120) return;
+    lastPaint = now;
+    const spd = speedMeter.update(loaded);
+    const pct = Math.min(99, Math.round((loaded / total) * 100));
+    if (onProgress) onProgress(pct);
+    paintProgress(loaded, total, spd, false, workerCount);
+  };
+
+  const fetchOneChunk = async (idx) => {
+    const { start, end } = chunkSpecs[idx];
+    const expectedLen = end - start + 1;
+    for (let attempt = 0; attempt <= RANGE_CHUNK_RETRIES; attempt++) {
+      let chunkLoaded = 0;
+      try {
+        const res = await fetch(url, {
+          credentials: "same-origin",
+          headers: { Range: `bytes=${start}-${end}` },
+          signal: parallelCtrl.signal,
+        });
+        if (res.status === 401) {
+          showAuthLock();
+          throw new Error("需要重新验证口令");
         }
-      } else if (msgEl) {
-        msgEl.textContent = `拉取到相册 · 已接收 ${formatBytes(loaded)}`;
+        if (res.status === 200) {
+          fallbackSingle = true;
+          parallelCtrl.abort();
+          return;
+        }
+        if (res.status !== 206) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `分片下载失败 (${res.status})`);
+        }
+        if (!res.body) {
+          const buf = new Uint8Array(await res.arrayBuffer());
+          chunkLoaded = buf.byteLength;
+          loaded += chunkLoaded;
+          parts[idx] = buf;
+          paintParallel();
+          return;
+        }
+        const reader = res.body.getReader();
+        const subChunks = [];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          subChunks.push(value);
+          chunkLoaded += value.byteLength;
+          loaded += value.byteLength;
+          paintParallel();
+        }
+        if (chunkLoaded !== expectedLen) {
+          throw new Error(`分片长度不匹配 (${chunkLoaded}/${expectedLen})`);
+        }
+        if (subChunks.length === 1) {
+          parts[idx] = subChunks[0];
+        } else {
+          const merged = new Uint8Array(chunkLoaded);
+          let offset = 0;
+          for (const sc of subChunks) {
+            merged.set(sc, offset);
+            offset += sc.byteLength;
+          }
+          parts[idx] = merged;
+        }
+        return;
+      } catch (err) {
+        loaded = Math.max(0, loaded - chunkLoaded);
+        if (controller.signal.aborted || parallelCtrl.signal.aborted || attempt >= RANGE_CHUNK_RETRIES) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
       }
     }
+  };
+
+  try {
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (parallelCtrl.signal.aborted) return;
+        const idx = nextIdx++;
+        if (idx >= chunkSpecs.length) return;
+        await fetchOneChunk(idx);
+      }
+    });
+    await Promise.all(workers);
+  } catch (err) {
+    parallelCtrl.abort();
+    if (fallbackSingle && !controller.signal.aborted) {
+      parts.length = 0;
+      return runSingleStream();
+    }
+    throw err;
+  } finally {
+    controller.signal.removeEventListener("abort", onParentAbort);
   }
-  if (msgEl && fillEl) {
-    fillEl.classList.remove("indeterminate");
-    fillEl.style.width = "100%";
-    msgEl.textContent = `拉取完成 (${formatBytes(loaded)})`;
+
+  if (fallbackSingle) {
+    parts.length = 0;
+    return runSingleStream();
   }
-  // Construct File directly from chunks and clear array immediately to avoid extra Blob memory copy.
-  const file = new File(chunks, filename, { type: contentType });
-  chunks.length = 0;
+
+  paintProgress(loaded, total, speedMeter.average(loaded), true, workerCount);
+  const file = new File(parts, filename, { type: contentType });
+  parts.length = 0;
   return file;
+}
+
+async function fetchUrlAsFile(url, filename, fallbackMime, onProgress, progressBox = null, knownSize = 0) {
+  return downloadFileWithConcurrency(url, {
+    filename,
+    fallbackMime,
+    onProgress,
+    progressBox,
+    labelPrefix: "拉取到相册",
+    maxBytes: 0,
+    knownSize,
+  });
 }
 
 async function shareFilesToPhotos(files) {
@@ -831,6 +1101,7 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
     }
 
     if (!isIconBtn) btn.textContent = "拉取中...";
+    const knownExactSize = item.size_estimated ? 0 : (item.size || 0);
     const file = await fetchUrlAsFile(
       mediaUrl,
       filename,
@@ -838,7 +1109,8 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
       (pct) => {
         if (!isIconBtn) btn.textContent = `拉取 ${pct}%`;
       },
-      progressBox
+      progressBox,
+      knownExactSize
     );
 
     try {
@@ -1030,88 +1302,15 @@ function renderDownloadGuideBox(box, { filename, sizeBytes, externalUrl, isVideo
   }
 }
 
-async function fetchFileWithProgressBox(url, filename, fallbackMime, progressBox) {
-  const controller = new AbortController();
-  let msgEl = null;
-  let fillEl = null;
-
-  if (progressBox) {
-    progressBox.classList.remove("hidden");
-    progressBox.innerHTML = `
-      <div class="job-progress-head">
-        <span class="js-job-msg">正在连接下载...</span>
-        <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
-      </div>
-      <div class="job-progress-track">
-        <div class="job-progress-fill indeterminate js-job-fill"></div>
-      </div>
-    `;
-    msgEl = progressBox.querySelector(".js-job-msg");
-    fillEl = progressBox.querySelector(".js-job-fill");
-    progressBox.querySelector(".js-job-cancel").addEventListener("click", () => controller.abort());
-  }
-
-  const res = await fetch(url, { credentials: "same-origin", signal: controller.signal });
-  if (res.status === 401) {
-    showAuthLock();
-    throw new Error("需要重新验证口令");
-  }
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `下载失败 (${res.status})`);
-  }
-
-  const total = Number(res.headers.get("content-length") || 0);
-  if (total > INLINE_FILE_PROGRESS_LIMIT_BYTES) {
-    controller.abort();
-    const err = new Error("TOO_LARGE_FOR_RAM");
-    err.actualSize = total;
-    throw err;
-  }
-
-  const contentType = res.headers.get("content-type")?.split(";")[0].trim() || fallbackMime;
-  if (!res.body) {
-    const blob = await res.blob();
-    return new File([blob], filename, { type: contentType });
-  }
-
-  const reader = res.body.getReader();
-  const chunks = [];
-  let loaded = 0;
-  let lastPaint = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
-    if (loaded > INLINE_FILE_PROGRESS_LIMIT_BYTES) {
-      controller.abort();
-      const err = new Error("TOO_LARGE_FOR_RAM");
-      err.actualSize = loaded;
-      throw err;
-    }
-    const now = performance.now();
-    if (msgEl && fillEl && now - lastPaint >= 120) {
-      lastPaint = now;
-      if (total > 0) {
-        const pct = Math.min(99, Math.round((loaded / total) * 100));
-        fillEl.classList.remove("indeterminate");
-        fillEl.style.width = `${pct}%`;
-        msgEl.textContent = `下载中 ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}`;
-      } else {
-        msgEl.textContent = `下载中 · 已接收 ${formatBytes(loaded)}`;
-      }
-    }
-  }
-
-  if (msgEl && fillEl) {
-    fillEl.classList.remove("indeterminate");
-    fillEl.style.width = "100%";
-    msgEl.textContent = `下载完成 (${formatBytes(loaded)})`;
-  }
-  const blob = new Blob(chunks, { type: contentType });
-  return new File([blob], filename, { type: contentType });
+async function fetchFileWithProgressBox(url, filename, fallbackMime, progressBox, knownSize = 0) {
+  return downloadFileWithConcurrency(url, {
+    filename,
+    fallbackMime,
+    progressBox,
+    labelPrefix: "下载中",
+    maxBytes: INLINE_FILE_PROGRESS_LIMIT_BYTES,
+    knownSize,
+  });
 }
 
 function triggerNativeDownload(url, filename) {
@@ -1170,7 +1369,8 @@ async function handleSaveToFile(item, btn, progressBox = null) {
 
     // Small/medium files (<=150MB): fetch with live visible progress bar inside the card.
     try {
-      const file = await fetchFileWithProgressBox(dlUrl, filename, mime, progressBox);
+      const knownExactSize = item.size_estimated ? 0 : sizeBytes;
+      const file = await fetchFileWithProgressBox(dlUrl, filename, mime, progressBox, knownExactSize);
       if (isIOSDevice() && navigator.canShare && navigator.canShare({ files: [file] })) {
         if (progressBox) {
           renderDownloadGuideBox(progressBox, {

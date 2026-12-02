@@ -22,7 +22,7 @@ from backend.sniffer import StoredMedia
 logger = logging.getLogger(__name__)
 
 MAX_REDIRECTS = 5
-STREAM_CHUNK_SIZE = 64 * 1024
+STREAM_CHUNK_SIZE = 256 * 1024
 SINGLE_IMAGE_MAX_BYTES = 50 * 1024 * 1024
 HEADER_CRLF_RE = re.compile(r"[\r\n]+")
 
@@ -255,6 +255,8 @@ class MediaService:
                     "-loglevel", "error",
                     "-y",
                     "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
+                    "-http_persistent", "1",
+                    "-multiple_requests", "1",
                 ]
                 if header_arg:
                     cmd.extend(["-headers", header_arg])

@@ -442,6 +442,8 @@ class JobManager:
                 "-progress", "pipe:1",
                 "-y",
                 "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
+                "-http_persistent", "1",
+                "-multiple_requests", "1",
             ]
             if header_arg:
                 cmd.extend(["-headers", header_arg])
@@ -539,13 +541,15 @@ class JobManager:
                 last_push = now
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 downloaded = d.get("downloaded_bytes") or 0
+                speed = d.get("speed") or 0
+                speed_str = f" · {_format_mb(int(speed))}/s" if speed > 0 else ""
                 if total > 0:
                     pct = min(88, max(1, int((downloaded / total) * 88)))
                     job.progress = pct
-                    job.message = f"下载中 {pct}% · {_format_mb(int(downloaded))}"
+                    job.message = f"服务端下载 {pct}% · {_format_mb(int(downloaded))}{speed_str}"
                 else:
                     job.progress = None
-                    job.message = f"下载中 · {_format_mb(int(downloaded))}"
+                    job.message = f"服务端下载 · {_format_mb(int(downloaded))}{speed_str}"
                 self._notify_threadsafe(job)
             elif status == "finished":
                 job.progress = 90
@@ -560,6 +564,8 @@ class JobManager:
                 "outtmpl": f"{out_prefix}.%(ext)s",
                 "progress_hooks": [progress_hook],
                 "socket_timeout": 20,
+                "concurrent_fragment_downloads": 8,
+                "http_chunk_size": 10 * 1024 * 1024,
             }
             ffmpeg_loc = _resolve_ytdlp_ffmpeg_location(self._settings.ffmpeg_bin)
             if ffmpeg_loc:
