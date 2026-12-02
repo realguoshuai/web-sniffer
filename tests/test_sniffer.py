@@ -1102,6 +1102,39 @@ def test_ytdlp_ffmpeg_location_resolves_bare_command_from_path(
         assert FFmpegPostProcessor(fixed_ydl).available is True
 
 
+def test_signed_download_token_allows_cookie_free_safari_handoff(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    cfg = Settings(access_pin="pin-safari-2026", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as authed, TestClient(app) as external_safari:
+        assert authed.post("/api/auth/login", json={"pin": "pin-safari-2026"}).status_code == 200
+        sniff = authed.post("/api/sniff", json={"url": f"{mock_site_url}files/report.pdf"})
+        assert sniff.status_code == 200
+        media_id = sniff.json()["files"][0]["id"]
+
+        # Unauthenticated external Safari gets 401 without dl_token.
+        assert external_safari.get(f"/api/media/{media_id}?download=1").status_code == 401
+
+        # Authed PWA mints a resource-scoped signed download token.
+        tok_resp = authed.get(f"/api/download-token?resource_id={media_id}")
+        assert tok_resp.status_code == 200
+        dl_token = tok_resp.json()["token"]
+        assert dl_token
+
+        # External Safari downloads cleanly with dl_token (no cookies needed).
+        dl_ok = external_safari.get(f"/api/media/{media_id}?download=1&dl_token={dl_token}")
+        assert dl_ok.status_code == 200
+        assert dl_ok.content == FAKE_PDF
+
+        # Token bound to media_id cannot be reused for another resource or tampered with.
+        assert external_safari.get(f"/api/media/{media_id}?download=1&dl_token={dl_token}x").status_code == 401
+        wrong_tok = authed.get("/api/download-token?resource_id=other_id_123").json()["token"]
+        assert external_safari.get(f"/api/media/{media_id}?download=1&dl_token={wrong_tok}").status_code == 401
+
+
+
 
 
 

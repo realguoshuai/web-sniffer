@@ -136,6 +136,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return
         raise HTTPException(status_code=401, detail="需要输入访问口令")
 
+    def require_download_auth(request: Request, resource_id: str, dl_token: str | None) -> None:
+        if not auth.enabled:
+            return
+        if dl_token and auth.verify_download_token(dl_token, resource_id):
+            return
+        require_auth(request)
+
+    @app.get("/api/download-token", dependencies=[Depends(require_auth)])
+    async def get_download_token(resource_id: str) -> dict[str, str]:
+        return {"token": auth.create_download_token(resource_id)}
+
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -237,8 +248,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="任务不存在")
         return {"cancelled": True}
 
-    @app.get("/api/jobs/{job_id}/file", dependencies=[Depends(require_auth)])
-    async def get_job_file(job_id: str, download: bool = False) -> FileResponse:
+    @app.get("/api/jobs/{job_id}/file")
+    async def get_job_file(
+        job_id: str, request: Request, download: bool = False, dl_token: str | None = None
+    ) -> FileResponse:
+        require_download_auth(request, job_id, dl_token)
         job = job_manager.get(job_id)
         if not job or job.status != "done" or not job.output_path or not job.output_path.exists():
             raise HTTPException(status_code=404, detail="任务文件尚未就绪或已过期")
@@ -321,10 +335,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get("/api/media/{media_id}", dependencies=[Depends(require_auth)])
+    @app.get("/api/media/{media_id}")
     async def get_media(
-        media_id: str, request: Request, download: bool = False, utf8: bool = False
+        media_id: str,
+        request: Request,
+        download: bool = False,
+        utf8: bool = False,
+        dl_token: str | None = None,
     ):
+        require_download_auth(request, media_id, dl_token)
         stored = store.get(media_id)
         if not stored:
             raise HTTPException(status_code=404, detail="资源已过期，请重新嗅探该网页")

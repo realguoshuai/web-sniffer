@@ -142,3 +142,26 @@ class PinAuth:
             return False
         expected = hmac.new(self._secret, exp_str.encode("utf-8"), hashlib.sha256).hexdigest()
         return hmac.compare_digest(sig, expected)
+
+    def create_download_token(self, resource_id: str, ttl_seconds: int = 600) -> str:
+        """Mint a short-lived HMAC token scoped to a single media/job ID for external Safari downloads."""
+        if not self.enabled:
+            return ""
+        exp = str(int(time.time()) + ttl_seconds)
+        msg = f"dl:{resource_id}:{exp}".encode("utf-8")
+        sig = hmac.new(self._secret, msg, hashlib.sha256).hexdigest()
+        return f"{exp}.{sig}"
+
+    def verify_download_token(self, token: str | None, resource_id: str) -> bool:
+        if not self.enabled:
+            return True
+        if not token or "." not in token or not resource_id:
+            return False
+        exp_str, sig = token.split(".", 1)
+        if not exp_str.isdigit():
+            return False
+        if int(exp_str) < int(time.time()):
+            return False
+        msg = f"dl:{resource_id}:{exp_str}".encode("utf-8")
+        expected = hmac.new(self._secret, msg, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected)

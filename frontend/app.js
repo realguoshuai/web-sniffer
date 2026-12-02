@@ -2,6 +2,7 @@ const HISTORY_KEY = "saveflow_history_v1";
 const THEME_KEY = "saveflow_theme_v1";
 const MIN_HD_DIMENSION = 150;
 const PHOTO_SHARE_WARN_BYTES = 200 * 1024 * 1024;
+const INLINE_FILE_PROGRESS_LIMIT_BYTES = 150 * 1024 * 1024;
 const FILE_BANDWIDTH_WARN_BYTES = 200 * 1024 * 1024;
 const MAX_BATCH_SHARE_IMAGES = 20;
 
@@ -642,8 +643,28 @@ async function handleExtractMp3(item, btn, progressBox) {
   btn.textContent = "提取中...";
   try {
     const job = await runMediaJob(item, "extract_mp3", progressBox);
-    triggerNativeDownload(`${job.download_url}?download=1`, job.filename);
-    showToast(`MP3 提取完成 (${formatBytes(job.size)})，已开始下载到「文件」`);
+    const dlUrl = `${job.download_url}?download=1`;
+    const externalUrl = await buildExternalDownloadUrl(dlUrl);
+    if (isIOSDevice()) {
+      const mp3File = await fetchFileWithProgressBox(dlUrl, job.filename, job.mime || "audio/mpeg", progressBox);
+      renderDownloadGuideBox(progressBox, {
+        filename: job.filename,
+        sizeBytes: mp3File.size,
+        externalUrl,
+        isVideo: false,
+        readyFile: mp3File,
+      });
+      showToast("MP3 提取完成！请轻点绿色按钮保存到「文件」", 4000);
+    } else {
+      triggerNativeDownload(dlUrl, job.filename);
+      renderDownloadGuideBox(progressBox, {
+        filename: job.filename,
+        sizeBytes: job.size,
+        externalUrl,
+        isVideo: false,
+      });
+      showToast(`MP3 提取完成 (${formatBytes(job.size)})，已开始下载到「文件」`);
+    }
   } catch (err) {
     showToast(err.message || "提取 MP3 失败", 3500);
   } finally {
@@ -770,6 +791,169 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
   }
 }
 
+function isIOSDevice() {
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+function extractResourceId(apiUrl) {
+  const mMedia = apiUrl.match(/\/api\/media\/([^/?#]+)/);
+  if (mMedia) return decodeURIComponent(mMedia[1]);
+  const mJob = apiUrl.match(/\/api\/jobs\/([^/?#]+)\/file/);
+  if (mJob) return decodeURIComponent(mJob[1]);
+  return "";
+}
+
+async function buildExternalDownloadUrl(rawDownloadUrl) {
+  const resourceId = extractResourceId(rawDownloadUrl);
+  if (!resourceId) return rawDownloadUrl;
+  try {
+    const data = await apiJson(`/api/download-token?resource_id=${encodeURIComponent(resourceId)}`);
+    if (data?.token) {
+      const sep = rawDownloadUrl.includes("?") ? "&" : "?";
+      return `${rawDownloadUrl}${sep}dl_token=${encodeURIComponent(data.token)}`;
+    }
+  } catch {
+    // Fall back to base URL if token fetch fails.
+  }
+  return rawDownloadUrl;
+}
+
+function renderDownloadGuideBox(box, { filename, sizeBytes, externalUrl, isVideo, readyFile = null }) {
+  if (!box) return;
+  box.classList.remove("hidden");
+  const sizeText = sizeBytes ? ` (${formatBytes(sizeBytes)})` : "";
+  const locationHint = isIOSDevice()
+    ? `保存位置：iPhone「文件」App →「浏览」→「下载项」${isVideo ? "（打开视频后点左下角分享 →「存储视频」即可存入相册）" : ""}`
+    : "文件已交由浏览器下载，可在浏览器「下载记录 / 下载文件夹」查看";
+
+  box.innerHTML = `
+    <div class="dl-guide-title"></div>
+    <p class="dl-guide-hint"></p>
+    <div class="dl-guide-actions"></div>
+  `;
+  box.querySelector(".dl-guide-title").textContent = readyFile
+    ? `下载完成：${filename}${sizeText}`
+    : `准备就绪：${filename}${sizeText}`;
+  box.querySelector(".dl-guide-hint").textContent = readyFile
+    ? "点击下方按钮可选择「存储到“文件”」（自选文件夹）或「存储视频 / 图像」进相册。"
+    : `${isVideo && sizeBytes > INLINE_FILE_PROGRESS_LIMIT_BYTES ? "视频较大（>150MB），为防 iOS 浏览器内存溢出，请点下方按钮用 Safari 原生下载（可见 ↓ 进度圈）。" : ""}${locationHint}`;
+
+  const actions = box.querySelector(".dl-guide-actions");
+  if (readyFile) {
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn btn-success btn-sm";
+    saveBtn.textContent = isVideo ? "保存到「文件」/ 相册" : "保存到「文件」";
+    saveBtn.addEventListener("click", async () => {
+      try {
+        await shareFilesToPhotos([readyFile]);
+        showToast("已打开系统保存面板，可点「存储到“文件”」或「存储视频」");
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          showToast("当前环境不支持系统保存面板，请点右侧链接下载", 3200);
+        }
+      }
+    });
+    actions.appendChild(saveBtn);
+  }
+
+  const link = document.createElement("a");
+  link.href = externalUrl;
+  link.target = "_blank";
+  link.rel = "noopener";
+  link.download = filename || "";
+  link.className = readyFile ? "btn btn-glass btn-sm" : "btn btn-primary btn-sm";
+  link.textContent = isIOSDevice() ? "在 Safari 下载（显示 ↓ 进度）" : "重新下载文件";
+  actions.appendChild(link);
+}
+
+async function fetchFileWithProgressBox(url, filename, fallbackMime, progressBox) {
+  const controller = new AbortController();
+  let msgEl = null;
+  let fillEl = null;
+
+  if (progressBox) {
+    progressBox.classList.remove("hidden");
+    progressBox.innerHTML = `
+      <div class="job-progress-head">
+        <span class="js-job-msg">正在连接下载...</span>
+        <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
+      </div>
+      <div class="job-progress-track">
+        <div class="job-progress-fill indeterminate js-job-fill"></div>
+      </div>
+    `;
+    msgEl = progressBox.querySelector(".js-job-msg");
+    fillEl = progressBox.querySelector(".js-job-fill");
+    progressBox.querySelector(".js-job-cancel").addEventListener("click", () => controller.abort());
+  }
+
+  const res = await fetch(url, { credentials: "same-origin", signal: controller.signal });
+  if (res.status === 401) {
+    showAuthLock();
+    throw new Error("需要重新验证口令");
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `下载失败 (${res.status})`);
+  }
+
+  const total = Number(res.headers.get("content-length") || 0);
+  if (total > INLINE_FILE_PROGRESS_LIMIT_BYTES) {
+    controller.abort();
+    const err = new Error("TOO_LARGE_FOR_RAM");
+    err.actualSize = total;
+    throw err;
+  }
+
+  const contentType = res.headers.get("content-type")?.split(";")[0].trim() || fallbackMime;
+  if (!res.body) {
+    const blob = await res.blob();
+    return new File([blob], filename, { type: contentType });
+  }
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  let lastPaint = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    if (loaded > INLINE_FILE_PROGRESS_LIMIT_BYTES) {
+      controller.abort();
+      const err = new Error("TOO_LARGE_FOR_RAM");
+      err.actualSize = loaded;
+      throw err;
+    }
+    const now = performance.now();
+    if (msgEl && fillEl && now - lastPaint >= 120) {
+      lastPaint = now;
+      if (total > 0) {
+        const pct = Math.min(99, Math.round((loaded / total) * 100));
+        fillEl.classList.remove("indeterminate");
+        fillEl.style.width = `${pct}%`;
+        msgEl.textContent = `下载中 ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}`;
+      } else {
+        msgEl.textContent = `下载中 · 已接收 ${formatBytes(loaded)}`;
+      }
+    }
+  }
+
+  if (msgEl && fillEl) {
+    fillEl.classList.remove("indeterminate");
+    fillEl.style.width = "100%";
+    msgEl.textContent = `下载完成 (${formatBytes(loaded)})`;
+  }
+  const blob = new Blob(chunks, { type: contentType });
+  return new File([blob], filename, { type: contentType });
+}
+
 function triggerNativeDownload(url, filename) {
   const a = document.createElement("a");
   a.href = url;
@@ -788,7 +972,7 @@ function triggerDirectPhoneDownload(url, filename) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  showToast("已发起手机直连下载（不消耗服务器流量）");
+  showToast("已发起手机直连下载（可在 Safari ↓ 下载项 /「文件」App 查看）", 3500);
 }
 
 async function handleSaveToFile(item, btn, progressBox = null) {
@@ -796,13 +980,95 @@ async function handleSaveToFile(item, btn, progressBox = null) {
   try {
     let dlUrl = `/api/media/${item.id}?download=1`;
     let filename = item.filename;
+    let mime = item.mime || "application/octet-stream";
+    let sizeBytes = item.size || 0;
+
     if (item.kind === "video" && progressBox) {
       const resolved = await resolveVideoMediaUrl(item, progressBox);
       dlUrl = `${resolved.url}?download=1`;
       filename = resolved.filename;
+      mime = resolved.mime || "video/mp4";
+      sizeBytes = item.size || sizeBytes;
     }
-    triggerNativeDownload(dlUrl, filename);
-    showToast("已开始下载，请在浏览器下载项 /「文件」App 查看");
+
+    const externalUrl = await buildExternalDownloadUrl(dlUrl);
+    const isVideo = item.kind === "video";
+
+    // Large files (>150MB): skip JS RAM buffering, hand off directly to native browser/Safari download.
+    if (sizeBytes > INLINE_FILE_PROGRESS_LIMIT_BYTES) {
+      if (progressBox) {
+        renderDownloadGuideBox(progressBox, { filename, sizeBytes, externalUrl, isVideo });
+      }
+      if (!isIOSDevice()) {
+        triggerNativeDownload(dlUrl, filename);
+        showToast(`已开始下载 ${filename}，请在浏览器下载项查看`, 3500);
+      } else {
+        showToast("文件超过 150MB，请点下方「在 Safari 下载」查看进度并保存", 4000);
+      }
+      return;
+    }
+
+    // Small/medium files (<=150MB): fetch with live visible progress bar inside the card.
+    try {
+      const file = await fetchFileWithProgressBox(dlUrl, filename, mime, progressBox);
+      if (isIOSDevice() && navigator.canShare && navigator.canShare({ files: [file] })) {
+        if (progressBox) {
+          renderDownloadGuideBox(progressBox, {
+            filename,
+            sizeBytes: file.size,
+            externalUrl,
+            isVideo,
+            readyFile: file,
+          });
+        }
+        try {
+          await navigator.share({ files: [file] });
+          showToast("请在系统面板选「存储到“文件”」或「存储视频」", 3500);
+        } catch (err) {
+          if (err.name === "NotAllowedError") {
+            showToast("下载完成！请轻点绿色按钮「保存到「文件」/ 相册」", 4000);
+          } else if (err.name !== "AbortError") {
+            showToast("请点下方按钮完成保存", 3200);
+          }
+        }
+      } else {
+        const blobUrl = URL.createObjectURL(file);
+        triggerNativeDownload(blobUrl, filename);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+        if (progressBox) {
+          renderDownloadGuideBox(progressBox, {
+            filename,
+            sizeBytes: file.size,
+            externalUrl,
+            isVideo,
+          });
+        }
+        showToast(`下载完成：${filename}`, 3500);
+      }
+    } catch (err) {
+      if (err.name === "AbortError") {
+        if (progressBox) progressBox.classList.add("hidden");
+        showToast("已取消下载");
+        return;
+      }
+      if (err.message === "TOO_LARGE_FOR_RAM") {
+        if (progressBox) {
+          renderDownloadGuideBox(progressBox, {
+            filename,
+            sizeBytes: err.actualSize || sizeBytes,
+            externalUrl,
+            isVideo,
+          });
+        }
+        if (!isIOSDevice()) {
+          triggerNativeDownload(dlUrl, filename);
+        } else {
+          showToast("文件超过 150MB，请点下方「在 Safari 下载」查看进度并保存", 4000);
+        }
+        return;
+      }
+      throw err;
+    }
   } catch (err) {
     showToast(err.message || "下载准备失败", 3500);
   } finally {
@@ -856,7 +1122,7 @@ function renderAudios(audios) {
       } else if (audio.direct_ok) {
         triggerDirectPhoneDownload(audio.url, audio.filename);
       } else {
-        handleSaveToFile(audio, fileBtn);
+        handleSaveToFile(audio, fileBtn, progressBox);
       }
     });
 
@@ -958,10 +1224,12 @@ function renderFiles(files) {
         </div>
       </div>
       <div class="media-tags">${tags.join("")}</div>
+      <div class="job-progress-box hidden"></div>
       <div class="pair-actions">${actionsHtml}</div>
     `;
     card.querySelector(".media-name").textContent = file.filename;
     card.querySelector(".media-source-url").textContent = file.url;
+    const progressBox = card.querySelector(".job-progress-box");
 
     const copyBtn = card.querySelector(".js-file-copy");
     if (copyBtn) {
@@ -1012,7 +1280,7 @@ function renderFiles(files) {
         if (file.direct_ok && isPreviewable) {
           window.open(`/api/media/${file.id}`, "_blank", "noopener");
         } else {
-          handleSaveToFile(file, e.currentTarget);
+          handleSaveToFile(file, e.currentTarget, progressBox);
         }
       });
     }
@@ -1378,8 +1646,33 @@ async function runNovelExport(format) {
       };
     });
 
-    triggerNativeDownload(`${finished.download_url}?download=1`, finished.filename);
-    showToast(`${finished.filename} 已开始下载（EPUB 可在「文件」中导入 iPhone 图书）`, 4000);
+    const novelDlUrl = `${finished.download_url}?download=1`;
+    const novelExternalUrl = await buildExternalDownloadUrl(novelDlUrl);
+    if (isIOSDevice()) {
+      const bookFile = await fetchFileWithProgressBox(
+        novelDlUrl,
+        finished.filename,
+        finished.mime || "application/octet-stream",
+        els.novelProgressBox
+      );
+      renderDownloadGuideBox(els.novelProgressBox, {
+        filename: finished.filename,
+        sizeBytes: bookFile.size,
+        externalUrl: novelExternalUrl,
+        isVideo: false,
+        readyFile: bookFile,
+      });
+      showToast("打包完成！轻点绿色按钮可存入「文件」或「图书」", 4000);
+    } else {
+      triggerNativeDownload(novelDlUrl, finished.filename);
+      renderDownloadGuideBox(els.novelProgressBox, {
+        filename: finished.filename,
+        sizeBytes: finished.size,
+        externalUrl: novelExternalUrl,
+        isVideo: false,
+      });
+      showToast(`${finished.filename} 已开始下载（EPUB 可在「文件」中导入 iPhone 图书）`, 4000);
+    }
   } catch (err) {
     showToast(err.message || "小说打包失败", 3600);
   } finally {
