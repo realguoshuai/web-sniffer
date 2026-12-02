@@ -522,9 +522,38 @@ function renderVideos(videos) {
     ];
     if (video.width && video.height) tags.push(`<span class="badge">${video.width}×${video.height}</span>`);
     if (video.duration) tags.push(`<span class="badge">${formatDuration(video.duration)}</span>`);
-    if (video.size) tags.push(`<span class="badge">${formatBytes(video.size)}</span>`);
+    if (video.size) {
+      tags.push(`<span class="badge">${video.size_estimated ? "约 " : ""}${formatBytes(video.size)}</span>`);
+    }
     if (video.direct_ok && !video.requires_job) {
       tags.push(`<span class="badge badge-direct">可直连 · 0流量</span>`);
+    }
+    const isHugeForIOS = isIOSDevice() && Boolean(video.size && video.size > INLINE_FILE_PROGRESS_LIMIT_BYTES);
+    if (isHugeForIOS) {
+      tags.push(`<span class="badge badge-warn">超大文件 · 走 Safari 下载</span>`);
+    }
+
+    let videoActionsHtml = "";
+    if (isHugeForIOS && !video.requires_job) {
+      videoActionsHtml = `
+        <a class="btn btn-primary btn-sm js-safari-direct" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center">在 Safari 打开并下载</a>
+        <button class="btn btn-glass btn-sm js-safari-copy" type="button">复制下载直链</button>
+        <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
+        <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
+      `;
+    } else if (isHugeForIOS && video.requires_job) {
+      videoActionsHtml = `
+        <button class="btn btn-primary btn-sm js-file" type="button">合成后 Safari 下载</button>
+        <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
+        <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
+      `;
+    } else {
+      videoActionsHtml = `
+        <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
+        <button class="btn btn-primary btn-sm js-photos" type="button">存到相册</button>
+        <button class="btn btn-glass btn-sm js-file" type="button">${video.direct_ok && !video.requires_job ? "手机直下" : "存到文件"}</button>
+        <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
+      `;
     }
 
     card.innerHTML = `
@@ -538,12 +567,7 @@ function renderVideos(videos) {
       <div class="media-tags">${tags.join("")}</div>
       <div class="job-progress-box hidden"></div>
       <div class="video-player-wrap hidden"></div>
-      <div class="video-actions">
-        <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
-        <button class="btn btn-primary btn-sm js-photos" type="button">存到相册</button>
-        <button class="btn btn-glass btn-sm js-file" type="button">${video.direct_ok && !video.requires_job ? "手机直下" : "存到文件"}</button>
-        <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
-      </div>
+      <div class="video-actions">${videoActionsHtml}</div>
     `;
     card.querySelector(".media-name").textContent = video.filename;
     card.querySelector(".media-source-url").textContent = video.url;
@@ -554,20 +578,33 @@ function renderVideos(videos) {
     const photosBtn = card.querySelector(".js-photos");
     const fileBtn = card.querySelector(".js-file");
     const mp3Btn = card.querySelector(".js-mp3");
+    const safariDirectLink = card.querySelector(".js-safari-direct");
+    const safariCopyBtn = card.querySelector(".js-safari-copy");
 
     previewBtn.addEventListener("click", () =>
       handleVideoPreview(video, previewWrap, previewBtn, progressBox)
     );
-    photosBtn.addEventListener("click", () =>
-      handleSaveToPhotos(video, photosBtn, progressBox)
-    );
-    fileBtn.addEventListener("click", () => {
-      if (video.direct_ok && !video.requires_job) {
-        triggerDirectPhoneDownload(video.url, video.filename);
-      } else {
-        handleSaveToFile(video, fileBtn, progressBox);
-      }
-    });
+    if (photosBtn) {
+      photosBtn.addEventListener("click", () =>
+        handleSaveToPhotos(video, photosBtn, progressBox)
+      );
+    }
+    if (fileBtn) {
+      fileBtn.addEventListener("click", () => {
+        if (video.direct_ok && !video.requires_job) {
+          triggerDirectPhoneDownload(video.url, video.filename);
+        } else {
+          handleSaveToFile(video, fileBtn, progressBox);
+        }
+      });
+    }
+    if (safariDirectLink && safariCopyBtn) {
+      wireDirectSafariButtons(safariDirectLink, safariCopyBtn, {
+        rawProxyUrl: `/api/media/${video.id}?download=1`,
+        directOk: Boolean(video.direct_ok),
+        directUrl: video.url,
+      });
+    }
     mp3Btn.addEventListener("click", () =>
       handleExtractMp3(video, mp3Btn, progressBox)
     );
@@ -812,6 +849,29 @@ function toSafariExternalHref(rawUrl) {
     return absUrl.replace(/^https?:/i, (m) => `x-safari-${m.toLowerCase()}`);
   }
   return absUrl;
+}
+
+function wireDirectSafariButtons(linkEl, copyBtn, { rawProxyUrl, directOk, directUrl }) {
+  let resolvedAbsUrl = directOk
+    ? directUrl
+    : new URL(rawProxyUrl, location.origin).href;
+  linkEl.href = toSafariExternalHref(resolvedAbsUrl);
+
+  if (!directOk) {
+    buildExternalDownloadUrl(rawProxyUrl).then((signedUrl) => {
+      resolvedAbsUrl = new URL(signedUrl, location.origin).href;
+      linkEl.href = toSafariExternalHref(resolvedAbsUrl);
+    });
+  }
+
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(resolvedAbsUrl);
+      showToast("已复制直链！去 Safari 地址栏粘贴打开即可看到 ↓ 进度条下载", 4000);
+    } catch {
+      window.prompt("请全选复制下方链接到 Safari 地址栏打开：", resolvedAbsUrl);
+    }
+  });
 }
 
 function extractResourceId(apiUrl) {
@@ -1218,6 +1278,7 @@ function renderFiles(files) {
     const isTxt = extLower === "txt";
     const isPreviewable = ["pdf", "txt", "csv", "md"].includes(extLower);
     const isHuge = file.size && file.size > FILE_BANDWIDTH_WARN_BYTES;
+    const isHugeForIOS = !isMagnet && isIOSDevice() && Boolean(file.size && file.size > INLINE_FILE_PROGRESS_LIMIT_BYTES);
     const tile = getFileTileMeta(extLower, isMagnet);
 
     const tags = [
@@ -1225,13 +1286,22 @@ function renderFiles(files) {
     ];
     if (file.size) tags.push(`<span class="badge">${formatBytes(file.size)}</span>`);
     if (file.direct_ok && !isMagnet) tags.push(`<span class="badge badge-direct">可直连 · 0流量</span>`);
-    if (isHuge && !file.direct_ok) tags.push(`<span class="badge badge-warn">大文件 · 注意云端流量</span>`);
+    if (isHugeForIOS) {
+      tags.push(`<span class="badge badge-warn">超大文件 · 走 Safari 下载</span>`);
+    } else if (isHuge && !file.direct_ok) {
+      tags.push(`<span class="badge badge-warn">大文件 · 注意云端流量</span>`);
+    }
 
     let actionsHtml = "";
     if (isMagnet) {
       actionsHtml = `
         <button class="btn btn-primary btn-sm js-file-copy" type="button">复制磁力链接</button>
         <a class="btn btn-glass btn-sm" href="${file.url}" style="text-decoration:none">唤起下载器</a>
+      `;
+    } else if (isHugeForIOS) {
+      actionsHtml = `
+        <a class="btn btn-primary btn-sm js-file-safari" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center">在 Safari 打开并下载</a>
+        <button class="btn btn-glass btn-sm js-file-safari-copy" type="button">复制下载直链</button>
       `;
     } else if (isTxt) {
       actionsHtml = `
@@ -1317,6 +1387,16 @@ function renderFiles(files) {
         } else {
           handleSaveToFile(file, e.currentTarget, progressBox);
         }
+      });
+    }
+
+    const fileSafariLink = card.querySelector(".js-file-safari");
+    const fileSafariCopy = card.querySelector(".js-file-safari-copy");
+    if (fileSafariLink && fileSafariCopy) {
+      wireDirectSafariButtons(fileSafariLink, fileSafariCopy, {
+        rawProxyUrl: `/api/media/${file.id}?download=1`,
+        directOk: Boolean(file.direct_ok),
+        directUrl: file.url,
       });
     }
 

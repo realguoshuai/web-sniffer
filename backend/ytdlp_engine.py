@@ -21,6 +21,7 @@ class YtDlpExtractedItem:
     label: str
     ytdlp_format: str | None = None
     size: int | None = None
+    size_estimated: bool = False
     width: int | None = None
     height: int | None = None
     duration: float | None = None
@@ -87,6 +88,17 @@ def _pick_size(fmt: dict[str, Any]) -> int | None:
     return int(size) if isinstance(size, (int, float)) and size > 0 else None
 
 
+def _estimate_size_from_tbr(
+    tbr_kbps: float | int | None, duration_sec: float | None
+) -> int | None:
+    if not isinstance(tbr_kbps, (int, float)) or tbr_kbps <= 0:
+        return None
+    if not isinstance(duration_sec, (int, float)) or duration_sec <= 0:
+        return None
+    est = int((tbr_kbps * 1000.0 / 8.0) * duration_sec)
+    return est if est > 0 else None
+
+
 def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | None:
     extractor = str(info.get("extractor_key") or info.get("extractor") or "").strip()
     if not extractor or extractor.lower() == "generic":
@@ -135,6 +147,7 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
             break
 
     audio_size = _pick_size(best_audio) if best_audio else None
+    audio_tbr = (best_audio.get("abr") or best_audio.get("tbr") or 0) if best_audio else 0
 
     for h in picked_heights:
         fmt = by_height[h]
@@ -142,7 +155,14 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
         direct_url = str(fmt.get("url") or webpage_url)
         fmt_id = str(fmt.get("format_id") or "")
         vid_size = _pick_size(fmt)
-        est_size = vid_size + (audio_size or 0) if (vid_size and not has_audio) else vid_size
+        size_estimated = False
+        if vid_size:
+            est_size = vid_size + (audio_size or 0) if not has_audio else vid_size
+        else:
+            fmt_tbr = fmt.get("tbr") or fmt.get("vbr") or 0
+            combined_tbr = fmt_tbr + (0 if has_audio else audio_tbr)
+            est_size = _estimate_size_from_tbr(combined_tbr, dur_val)
+            size_estimated = est_size is not None
 
         # Progressive MP4 can be streamed directly; split DASH/HLS goes through yt-dlp job merger.
         if has_audio and fmt.get("ext") == "mp4" and fmt.get("protocol") in {"http", "https"}:
@@ -163,6 +183,7 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
                 label=f"{h}p · {extractor}",
                 ytdlp_format=ytdlp_selector,
                 size=est_size,
+                size_estimated=size_estimated,
                 width=fmt.get("width") if isinstance(fmt.get("width"), int) else None,
                 height=h,
                 duration=dur_val,
@@ -175,6 +196,11 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
         direct = info["url"]
         ext = str(info.get("ext") or "mp4").lower()
         clean_ext = re.sub(r"[^a-z0-9]", "", ext) or "mp4"
+        direct_size = _pick_size(info)
+        direct_est = False
+        if direct_size is None:
+            direct_size = _estimate_size_from_tbr(info.get("tbr"), dur_val)
+            direct_est = direct_size is not None
         videos.append(
             YtDlpExtractedItem(
                 kind="video",
@@ -184,7 +210,8 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
                 ext=clean_ext,
                 label=f"原画 · {extractor}",
                 ytdlp_format="bestvideo+bestaudio/best" if clean_ext not in {"mp4", "webm"} else None,
-                size=_pick_size(info),
+                size=direct_size,
+                size_estimated=direct_est,
                 width=info.get("width") if isinstance(info.get("width"), int) else None,
                 height=info.get("height") if isinstance(info.get("height"), int) else None,
                 duration=dur_val,
@@ -194,6 +221,11 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
 
     if best_audio:
         a_ext = str(best_audio.get("ext") or "m4a").lower()
+        a_size = _pick_size(best_audio)
+        a_est = False
+        if a_size is None:
+            a_size = _estimate_size_from_tbr(audio_tbr, dur_val)
+            a_est = a_size is not None
         audios.append(
             YtDlpExtractedItem(
                 kind="audio",
@@ -203,7 +235,8 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
                 ext="mp3",
                 label=f"纯音频 · {extractor}",
                 ytdlp_format="bestaudio/best",
-                size=_pick_size(best_audio),
+                size=a_size,
+                size_estimated=a_est,
                 duration=dur_val,
             )
         )

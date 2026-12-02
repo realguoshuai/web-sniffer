@@ -131,6 +131,7 @@ MAX_SCREENSHOT_HEIGHT = 16000
 
 CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)$")
 HLS_RESOLUTION_RE = re.compile(r"RESOLUTION=(\d+)x(\d+)")
+HLS_BANDWIDTH_RE = re.compile(r"(?:AVERAGE-)?BANDWIDTH=(\d+)")
 HLS_EXTINF_RE = re.compile(r"#EXTINF:([\d.]+)")
 CD_FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)")
 CD_FILENAME_RE = re.compile(r'filename\s*=\s*"?([^";\r\n]+)"?')
@@ -145,6 +146,7 @@ class MediaItem:
     ext: str
     is_hls: bool = False
     size: int | None = None
+    size_estimated: bool = False
     width: int | None = None
     height: int | None = None
     duration: float | None = None
@@ -168,6 +170,7 @@ class MediaItem:
             "requires_job": bool(self.is_hls or self.ytdlp_format),
             "direct_ok": self.direct_ok,
             "size": self.size,
+            "size_estimated": self.size_estimated,
             "width": self.width,
             "height": self.height,
             "duration": round(self.duration, 1) if self.duration is not None else None,
@@ -381,7 +384,7 @@ def _classify_response(
     return None
 
 
-def _parse_hls_metadata(text: str) -> tuple[int | None, int | None, float | None]:
+def _parse_hls_metadata(text: str) -> tuple[int | None, int | None, float | None, int | None]:
     max_w: int | None = None
     max_h: int | None = None
     for w_str, h_str in HLS_RESOLUTION_RE.findall(text):
@@ -389,9 +392,12 @@ def _parse_hls_metadata(text: str) -> tuple[int | None, int | None, float | None
         if max_w is None or (w * h > max_w * (max_h or 0)):
             max_w, max_h = w, h
 
+    bandwidths = [int(b) for b in HLS_BANDWIDTH_RE.findall(text) if int(b) > 0]
+    max_bw = max(bandwidths) if bandwidths else None
+
     durations = [float(d) for d in HLS_EXTINF_RE.findall(text)]
     total_duration = sum(durations) if durations else None
-    return max_w, max_h, total_duration
+    return max_w, max_h, total_duration, max_bw
 
 
 def _parse_cookie_string(raw_cookie: str, target_url: str) -> list[dict[str, Any]]:
@@ -782,11 +788,16 @@ class SnifferEngine:
 
                         width = height = None
                         duration = None
+                        size_estimated = False
                         if is_hls:
+                            size = None
                             body = await resp.aread()
                             text = body[:65536].decode("utf-8", errors="ignore")
                             if "#EXTM3U" in text:
-                                width, height, duration = _parse_hls_metadata(text)
+                                width, height, duration, bw = _parse_hls_metadata(text)
+                                if bw and duration:
+                                    size = int((bw / 8.0) * duration)
+                                    size_estimated = True
 
                         store_headers = {"User-Agent": ua}
                         if custom_cookie:
@@ -800,6 +811,7 @@ class SnifferEngine:
                             ext=ext,
                             is_hls=is_hls,
                             size=size,
+                            size_estimated=size_estimated,
                             width=width,
                             height=height,
                             duration=duration,
@@ -903,6 +915,7 @@ class SnifferEngine:
                 ext=v.ext,
                 is_hls=False,
                 size=v.size,
+                size_estimated=v.size_estimated,
                 width=v.width,
                 height=v.height,
                 duration=v.duration,
@@ -924,6 +937,7 @@ class SnifferEngine:
                 mime="audio/mpeg" if a.ext == "mp3" else a.mime,
                 ext=a.ext,
                 size=a.size,
+                size_estimated=a.size_estimated,
                 duration=a.duration,
                 source="ytdlp",
                 filename=_build_filename(res.title, "audio", a.ext, idx),
@@ -1139,11 +1153,12 @@ class SnifferEngine:
                 width: int | None = None
                 height: int | None = None
                 duration: float | None = None
+                bandwidth_bps: int | None = None
                 if is_hls and (size is None or size < 512_000):
                     try:
                         text = await response.text()
                         if "#EXTM3U" in text:
-                            width, height, duration = _parse_hls_metadata(text)
+                            width, height, duration, bandwidth_bps = _parse_hls_metadata(text)
                     except Exception:
                         pass
 
@@ -1158,6 +1173,7 @@ class SnifferEngine:
                     meta["width"] = meta["width"] or width
                     meta["height"] = meta["height"] or height
                     meta["duration"] = meta["duration"] or duration
+                    meta["bandwidth_bps"] = meta.get("bandwidth_bps") or bandwidth_bps
                     meta["preferred_name"] = meta.get("preferred_name") or cd_name
                 else:
                     captured[res_url] = (
@@ -1172,6 +1188,7 @@ class SnifferEngine:
                             "width": width,
                             "height": height,
                             "duration": duration,
+                            "bandwidth_bps": bandwidth_bps,
                             "poster": None,
                             "source": "network",
                             "preferred_name": cd_name,
@@ -1513,6 +1530,15 @@ class SnifferEngine:
                 if m.get("is_hls") and not m.get("duration"):
                     m["duration"] = fallback_dur
 
+        # Estimate HLS byte size when both BANDWIDTH (bps) and duration are known (never raw .m3u8 text bytes).
+        for m, _ in raw_videos:
+            if m.get("is_hls") and not m.get("size"):
+                bw = m.get("bandwidth_bps")
+                dur = m.get("duration")
+                if bw and dur:
+                    m["size"] = int((bw / 8.0) * dur)
+                    m["size_estimated"] = True
+
         # Probe whether resources allow direct phone downloads without Referer/Cookie (0 server bandwidth!).
         if not custom_cookie:
             await self._probe_direct_ok(raw_videos + raw_audios + raw_files, ua=ua)
@@ -1552,6 +1578,7 @@ class SnifferEngine:
                 ext=meta["ext"],
                 is_hls=meta["is_hls"],
                 size=meta["size"],
+                size_estimated=bool(meta.get("size_estimated", False)),
                 width=meta["width"],
                 height=meta["height"],
                 duration=meta["duration"],
@@ -1724,10 +1751,11 @@ class SnifferEngine:
                                 text = body_bytes[:65536].decode("utf-8", errors="ignore")
                                 if "#EXTM3U" not in text:
                                     return None
-                                w, h, dur = _parse_hls_metadata(text)
+                                w, h, dur, bw = _parse_hls_metadata(text)
                                 meta["width"] = meta["width"] or w
                                 meta["height"] = meta["height"] or h
                                 meta["duration"] = meta["duration"] or dur
+                                meta["bandwidth_bps"] = meta.get("bandwidth_bps") or bw
 
                             meta["url"] = current_url
                             return (meta, headers)
@@ -1789,6 +1817,12 @@ class SnifferEngine:
                                 ct.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES
                             ):
                                 meta["direct_ok"] = True
+                                if not meta.get("size"):
+                                    probed_size = _parse_content_size(
+                                        {k.lower(): v for k, v in resp.headers.items()}
+                                    )
+                                    if probed_size:
+                                        meta["size"] = probed_size
                             return
                         finally:
                             await resp.aclose()

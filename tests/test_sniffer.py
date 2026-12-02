@@ -820,8 +820,11 @@ def test_live_probe_regressions_beacon_hls_size_cf_warning_and_article_mode(
         assert f"{mock_site_url}beacon" not in file_urls
 
         hls_master = next(v for v in data["videos"] if v["url"] == f"{mock_site_url}media/master.m3u8")
-        assert hls_master["size"] is None
+        assert hls_master["size"] == int((2_800_000 / 8.0) * 25.5)
+        assert hls_master["size_estimated"] is True
         assert hls_master["duration"] == 25.5
+        hls_sub = next(v for v in data["videos"] if v["url"] == f"{mock_site_url}media/1080p.m3u8")
+        assert hls_sub["size"] is None
 
         # 2. Anti-bot interstitial page emits a clear warning.
         cf_res = client.post("/api/sniff", json={"url": f"{mock_site_url}cf-block"})
@@ -1132,6 +1135,24 @@ def test_signed_download_token_allows_cookie_free_safari_handoff(
         assert external_safari.get(f"/api/media/{media_id}?download=1&dl_token={dl_token}x").status_code == 401
         wrong_tok = authed.get("/api/download-token?resource_id=other_id_123").json()["token"]
         assert external_safari.get(f"/api/media/{media_id}?download=1&dl_token={wrong_tok}").status_code == 401
+
+
+def test_ytdlp_bitrate_size_estimation_when_filesize_missing() -> None:
+    sample_info = {
+        "extractor_key": "Twitter",
+        "title": "Long X Video",
+        "webpage_url": "https://x.com/demo/status/999",
+        "duration": 600,
+        "formats": [
+            {"format_id": "hls-1", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "width": 1920, "ext": "mp4", "protocol": "m3u8_native", "tbr": 2400},
+        ],
+    }
+    res = _build_presets(sample_info, sample_info["webpage_url"])
+    assert res is not None
+    assert len(res.videos) == 1
+    assert res.videos[0].size == int((2400 * 1000 / 8) * 600)  # 180 MB
+    assert res.videos[0].size_estimated is True
+
 
 
 
