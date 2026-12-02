@@ -538,12 +538,14 @@ function renderVideos(videos) {
       videoActionsHtml = `
         <a class="btn btn-primary btn-sm js-safari-direct" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center">在 Safari 打开并下载</a>
         <button class="btn btn-glass btn-sm js-safari-copy" type="button">复制下载直链</button>
+        <button class="btn btn-soft btn-sm js-photos" type="button">强行存相册</button>
         <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
         <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
       `;
     } else if (isHugeForIOS && video.requires_job) {
       videoActionsHtml = `
         <button class="btn btn-primary btn-sm js-file" type="button">合成后 Safari 下载</button>
+        <button class="btn btn-soft btn-sm js-photos" type="button">强行存相册</button>
         <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
         <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
       `;
@@ -710,8 +712,28 @@ async function handleExtractMp3(item, btn, progressBox) {
   }
 }
 
-async function fetchUrlAsFile(url, filename, fallbackMime, onProgress) {
-  const res = await fetch(url, { credentials: "same-origin" });
+async function fetchUrlAsFile(url, filename, fallbackMime, onProgress, progressBox = null) {
+  const controller = new AbortController();
+  let msgEl = null;
+  let fillEl = null;
+
+  if (progressBox) {
+    progressBox.classList.remove("hidden");
+    progressBox.innerHTML = `
+      <div class="job-progress-head">
+        <span class="js-job-msg">正在拉取文件到内存...</span>
+        <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
+      </div>
+      <div class="job-progress-track">
+        <div class="job-progress-fill indeterminate js-job-fill"></div>
+      </div>
+    `;
+    msgEl = progressBox.querySelector(".js-job-msg");
+    fillEl = progressBox.querySelector(".js-job-fill");
+    progressBox.querySelector(".js-job-cancel").addEventListener("click", () => controller.abort());
+  }
+
+  const res = await fetch(url, { credentials: "same-origin", signal: controller.signal });
   if (res.status === 401) {
     showAuthLock();
     throw new Error("需要重新验证口令");
@@ -724,7 +746,7 @@ async function fetchUrlAsFile(url, filename, fallbackMime, onProgress) {
   const total = Number(res.headers.get("content-length") || 0);
   const contentType = res.headers.get("content-type")?.split(";")[0].trim() || fallbackMime;
 
-  if (!res.body || !total) {
+  if (!res.body) {
     const blob = await res.blob();
     return new File([blob], filename, { type: contentType });
   }
@@ -732,15 +754,37 @@ async function fetchUrlAsFile(url, filename, fallbackMime, onProgress) {
   const reader = res.body.getReader();
   const chunks = [];
   let loaded = 0;
+  let lastPaint = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     chunks.push(value);
     loaded += value.byteLength;
-    if (onProgress) onProgress(Math.min(99, Math.round((loaded / total) * 100)));
+    const now = performance.now();
+    if (now - lastPaint >= 120) {
+      lastPaint = now;
+      if (total > 0) {
+        const pct = Math.min(99, Math.round((loaded / total) * 100));
+        if (onProgress) onProgress(pct);
+        if (msgEl && fillEl) {
+          fillEl.classList.remove("indeterminate");
+          fillEl.style.width = `${pct}%`;
+          msgEl.textContent = `拉取到相册 ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}`;
+        }
+      } else if (msgEl) {
+        msgEl.textContent = `拉取到相册 · 已接收 ${formatBytes(loaded)}`;
+      }
+    }
   }
-  const blob = new Blob(chunks, { type: contentType });
-  return new File([blob], filename, { type: contentType });
+  if (msgEl && fillEl) {
+    fillEl.classList.remove("indeterminate");
+    fillEl.style.width = "100%";
+    msgEl.textContent = `拉取完成 (${formatBytes(loaded)})`;
+  }
+  // Construct File directly from chunks and clear array immediately to avoid extra Blob memory copy.
+  const file = new File(chunks, filename, { type: contentType });
+  chunks.length = 0;
+  return file;
 }
 
 async function shareFilesToPhotos(files) {
@@ -763,13 +807,13 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
       return;
     } catch (err) {
       if (err.name === "AbortError") return;
-      showToast("当前浏览器不支持直接分享存相册，请点「存到文件」", 3500);
+      showToast("当前浏览器不支持直接分享存相册，请改用 Safari 下载", 3500);
       return;
     }
   }
 
-  if (item.size && item.size > PHOTO_SHARE_WARN_BYTES) {
-    showToast("视频超过 200MB，建议使用「手机直下 / 存到文件」以免超出 iOS 内存限制", 4000);
+  if (item.size && item.size > INLINE_FILE_PROGRESS_LIMIT_BYTES) {
+    showToast("视频较大，正在强行拉取存入相册（若超 iOS 内存可能失败，可随时改用 Safari 下载）", 4500);
   }
 
   const origHtml = btn.innerHTML;
@@ -787,9 +831,15 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
     }
 
     if (!isIconBtn) btn.textContent = "拉取中...";
-    const file = await fetchUrlAsFile(mediaUrl, filename, mime, (pct) => {
-      if (!isIconBtn) btn.textContent = `拉取 ${pct}%`;
-    });
+    const file = await fetchUrlAsFile(
+      mediaUrl,
+      filename,
+      mime,
+      (pct) => {
+        if (!isIconBtn) btn.textContent = `拉取 ${pct}%`;
+      },
+      progressBox
+    );
 
     try {
       await shareFilesToPhotos([file]);
@@ -804,7 +854,17 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
         state.readyShareFiles.set(item.id, file);
         btn.classList.add("btn-success", "ready");
         if (!isIconBtn) btn.textContent = "已就绪 · 点此存相册";
-        showToast("文件已就绪，再轻点一次绿色按钮即可存入相册", 3500);
+        if (progressBox) {
+          const externalUrl = await buildExternalDownloadUrl(`${mediaUrl}?download=1`);
+          renderDownloadGuideBox(progressBox, {
+            filename,
+            sizeBytes: file.size,
+            externalUrl,
+            isVideo: item.kind === "video",
+            readyFile: file,
+          });
+        }
+        showToast("文件已就绪，再轻点一次绿色按钮即可存入相册", 4000);
         return;
       }
       if (err.message === "UNSUPPORTED_SHARE") {
@@ -821,7 +881,12 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
       throw err;
     }
   } catch (err) {
-    showToast(err.message || "保存失败", 3500);
+    if (err.name === "AbortError") {
+      if (progressBox) progressBox.classList.add("hidden");
+      showToast("已取消拉取");
+    } else {
+      showToast(err.message || "保存失败（大视频可能超出浏览器内存限制，可改用 Safari 下载）", 4000);
+    }
     btn.innerHTML = origHtml;
   } finally {
     btn.disabled = false;
