@@ -1120,8 +1120,23 @@ function openImageModal(img) {
   els.modalTitle.textContent = img.filename;
   els.modalBody.innerHTML = "";
   const imageEl = document.createElement("img");
-  imageEl.src = `/api/media/${img.id}`;
   imageEl.alt = img.filename;
+  imageEl.referrerPolicy = "no-referrer";
+  const proxyUrl = `/api/media/${img.id}`;
+  if (img.source !== "screenshot" && /^https:\/\//i.test(img.url)) {
+    imageEl.addEventListener(
+      "error",
+      () => {
+        if (imageEl.src !== new URL(proxyUrl, location.origin).href) {
+          imageEl.src = proxyUrl;
+        }
+      },
+      { once: true }
+    );
+    imageEl.src = img.url;
+  } else {
+    imageEl.src = proxyUrl;
+  }
   els.modalBody.appendChild(imageEl);
 
   els.modalFooter.innerHTML = "";

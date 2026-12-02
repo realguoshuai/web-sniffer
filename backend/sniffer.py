@@ -109,6 +109,18 @@ NON_MEDIA_MIME_PREFIXES = (
     "application/javascript",
     "text/javascript",
 )
+IGNORED_TRACKING_PATH_RE = re.compile(
+    r"/(?:beacon|collect|telemetry|analytics|pixel|ping|metrics|track|event|log)(?:/|$|\.)",
+    re.IGNORECASE,
+)
+ANTIBOT_TITLE_HINTS = (
+    "just a moment",
+    "请稍候",
+    "attention required",
+    "verify you are human",
+    "access denied",
+    "ddos-guard",
+)
 MAX_PROBES_PER_KIND = 10
 MAX_SCREENSHOT_HEIGHT = 16000
 
@@ -325,6 +337,10 @@ def _classify_response(
     if suffix in SEGMENT_EXTENSIONS or suffix in IGNORED_ASSET_EXTENSIONS:
         return None
     if any(mime.startswith(bad) for bad in IGNORED_ASSET_MIME_PREFIXES):
+        return None
+    if any(mime.startswith(bad) for bad in NON_MEDIA_MIME_PREFIXES):
+        return None
+    if IGNORED_TRACKING_PATH_RE.search(path_lower) and "attachment" not in content_disposition.lower():
         return None
 
     if any(t in mime for t in HLS_CONTENT_TYPES) or path_lower.endswith(".m3u8"):
@@ -1029,6 +1045,16 @@ class SnifferEngine:
                     return
                 if kind == "audio" and size is not None and size < 4096:
                     return
+                if kind == "file":
+                    mime_main = content_type.split(";")[0].strip().lower()
+                    path_ext = Path(urlparse(res_url).path.lower()).suffix
+                    if (
+                        mime_main == "application/octet-stream"
+                        and path_ext not in FILE_EXTENSIONS
+                        and "attachment" not in content_disp.lower()
+                        and (size is None or size < 10240)
+                    ):
+                        return
 
                 req_headers = await response.request.all_headers()
                 fwd_headers = _filter_forward_headers(req_headers, url, ua, custom_cookie)
@@ -1046,10 +1072,12 @@ class SnifferEngine:
 
                 ext = _guess_extension(res_url, content_type, kind, is_hls)
                 cd_name = _extract_cd_filename(content_disp)
+                # Never report .m3u8 playlist text length as video size.
+                effective_size = None if is_hls else size
                 existing = captured.get(res_url)
                 if existing:
                     meta, _ = existing
-                    meta["size"] = meta["size"] or size
+                    meta["size"] = meta["size"] or effective_size
                     meta["width"] = meta["width"] or width
                     meta["height"] = meta["height"] or height
                     meta["duration"] = meta["duration"] or duration
@@ -1063,7 +1091,7 @@ class SnifferEngine:
                             or ("application/vnd.apple.mpegurl" if is_hls else f"{kind}/{ext}"),
                             "ext": ext,
                             "is_hls": is_hls,
-                            "size": size,
+                            "size": effective_size,
                             "width": width,
                             "height": height,
                             "duration": duration,
@@ -1132,6 +1160,11 @@ class SnifferEngine:
                 page_title = (await page.title()).strip()
             except Exception:
                 page_title = ""
+
+            if any(hint in page_title.lower() for hint in ANTIBOT_TITLE_HINTS):
+                warnings.append(
+                    "目标网站启用了人机验证/反爬拦截（如 Cloudflare），自动嗅探无法绕过；如为自己已登录站点可尝试填入 Cookie。"
+                )
 
             default_headers: dict[str, str] = {"Referer": final_url, "User-Agent": ua}
             if custom_cookie:
@@ -1383,6 +1416,16 @@ class SnifferEngine:
             self._verify_unconfirmed(raw_audios, kind="audio"),
             self._verify_unconfirmed(raw_files, kind="file"),
         )
+
+        # Propagate duration from HLS sub-playlists onto HLS master playlists so SSE shows accurate %.
+        hls_durations = [
+            m["duration"] for m, _ in raw_videos if m.get("is_hls") and m.get("duration")
+        ]
+        if hls_durations:
+            fallback_dur = max(hls_durations)
+            for m, _ in raw_videos:
+                if m.get("is_hls") and not m.get("duration"):
+                    m["duration"] = fallback_dur
 
         # Probe whether resources allow direct phone downloads without Referer/Cookie (0 server bandwidth!).
         if not custom_cookie:

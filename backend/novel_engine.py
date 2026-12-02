@@ -311,7 +311,10 @@ def parse_novel_directory(html_text: str, page_url: str) -> NovelInspectResult:
     # Strategy 1: Links explicitly matching chapter naming patterns.
     pattern_matches = [(u, t) for u, t in dedup_links if CHAPTER_TITLE_RE.search(t)]
 
-    # Strategy 2: Largest same-directory link cluster (handles sites with custom chapter titles).
+    # Strategy 2: Largest same-directory link cluster (only when page is NOT already a long standalone article).
+    single_title, paragraphs = extract_clean_content(html_text)
+    prose_chars = sum(len(p) for p in paragraphs)
+
     by_dir: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for u, t in dedup_links:
         path = urlparse(u).path
@@ -326,7 +329,7 @@ def parse_novel_directory(html_text: str, page_url: str) -> NovelInspectResult:
     chosen: list[tuple[str, str]] = []
     if len(pattern_matches) >= 3:
         chosen = pattern_matches
-    elif len(largest_cluster) >= 8:
+    elif len(largest_cluster) >= 8 and prose_chars < 1200:
         chosen = largest_cluster
 
     if chosen:
@@ -342,7 +345,6 @@ def parse_novel_directory(html_text: str, page_url: str) -> NovelInspectResult:
         )
 
     # Fallback: single chapter / standalone article extraction.
-    single_title, paragraphs = extract_clean_content(html_text)
     preview = "\n".join(paragraphs[:3])[:260]
     return NovelInspectResult(
         mode="single",
@@ -390,7 +392,11 @@ async def inspect_novel_url(
     custom_cookie: str | None = None,
     allow_private: bool = False,
 ) -> NovelInspectResult:
-    headers = {"User-Agent": DEFAULT_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
+    headers = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
     if custom_cookie:
         headers["Cookie"] = custom_cookie
 

@@ -37,10 +37,22 @@ class YtDlpResult:
     images: list[YtDlpExtractedItem] = field(default_factory=list)
 
 
+class _SilentLogger:
+    def debug(self, msg: str) -> None:
+        return
+
+    def warning(self, msg: str) -> None:
+        return
+
+    def error(self, msg: str) -> None:
+        return
+
+
 def _extract_sync(url: str, custom_cookie: str | None = None) -> dict[str, Any] | None:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "logger": _SilentLogger(),
         "skip_download": True,
         "noplaylist": True,
         "socket_timeout": 12,

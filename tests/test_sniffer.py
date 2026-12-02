@@ -54,7 +54,7 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
                 '<a href="/files/demo.torrent">种子文件</a>'
                 f'<a href="{SAMPLE_MAGNET}">磁力资源</a>'
                 '<iframe src="/embed"></iframe>'
-                "<script>fetch('/media/master.m3u8');</script>"
+                "<script>fetch('/media/master.m3u8'); fetch('/media/1080p.m3u8'); fetch('/beacon');</script>"
                 "</body></html>"
             ).encode("utf-8")
             self.send_response(200)
@@ -208,6 +208,33 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if self.path == "/media/1080p.m3u8":
+            body = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10.0,\nseg1.ts\n#EXTINF:15.5,\nseg2.ts\n#EXT-X-ENDLIST\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/beacon":
+            body = b"01234567890"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/cf-block":
+            html = b"<!doctype html><html><head><title>Just a moment...</title></head><body>Checking your browser...</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
             return
 
         if self.path in {"/media/hd.png", "/media/lazy.png", "/media/iframe_pic.png"}:
@@ -621,5 +648,44 @@ def test_font_assets_ignored_and_extensionless_download_detected(
         assert files[0]["filename"] == "buffett_letters.pdf"
         assert files[0]["ext"] == "pdf"
         assert files[0]["size"] == len(FAKE_PDF)
+
+
+def test_live_probe_regressions_beacon_hls_size_cf_warning_and_article_mode(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    from backend.novel_engine import parse_novel_directory
+
+    cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin123"}).status_code == 200
+
+        # 1. Beacon 11-byte octet-stream ignored & HLS playlist hides text size + inherits duration.
+        res = client.post("/api/sniff", json={"url": mock_site_url})
+        assert res.status_code == 200
+        data = res.json()
+        file_urls = [f["url"] for f in data["files"]]
+        assert f"{mock_site_url}beacon" not in file_urls
+
+        hls_master = next(v for v in data["videos"] if v["url"] == f"{mock_site_url}media/master.m3u8")
+        assert hls_master["size"] is None
+        assert hls_master["duration"] == 25.5
+
+        # 2. Anti-bot interstitial page emits a clear warning.
+        cf_res = client.post("/api/sniff", json={"url": f"{mock_site_url}cf-block"})
+        assert cf_res.status_code == 200
+        assert any("人机验证" in w or "反爬" in w for w in cf_res.json()["warnings"])
+
+    # 3. Long article with many same-directory wiki links must stay `single`, not `book`.
+    wiki_links = "".join(f'<a href="/wiki/Topic_{i}">相关词条{i}</a> ' for i in range(15))
+    long_prose = "<p>" + ("这是一段很长的百科正文内容，用来模拟维基百科或博客文章的真实阅读段落。" * 35) + "</p>"
+    article_html = (
+        f"<html><head><title>傲慢与偏见 - 百科</title></head><body>"
+        f"<h1>傲慢与偏见</h1><article>{long_prose}<div>{wiki_links}</div></article></body></html>"
+    )
+    parsed = parse_novel_directory(article_html, "https://wiki.example.org/wiki/Pride")
+    assert parsed.mode == "single"
+
 
 
