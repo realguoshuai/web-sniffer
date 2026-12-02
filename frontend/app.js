@@ -798,6 +798,22 @@ function isIOSDevice() {
   );
 }
 
+function isIOSStandalonePWA() {
+  return (
+    isIOSDevice() &&
+    (window.navigator.standalone === true ||
+      window.matchMedia?.("(display-mode: standalone)")?.matches === true)
+  );
+}
+
+function toSafariExternalHref(rawUrl) {
+  const absUrl = new URL(rawUrl, location.origin).href;
+  if (isIOSStandalonePWA() && /^https?:\/\//i.test(absUrl)) {
+    return absUrl.replace(/^https?:/i, (m) => `x-safari-${m.toLowerCase()}`);
+  }
+  return absUrl;
+}
+
 function extractResourceId(apiUrl) {
   const mMedia = apiUrl.match(/\/api\/media\/([^/?#]+)/);
   if (mMedia) return decodeURIComponent(mMedia[1]);
@@ -860,14 +876,33 @@ function renderDownloadGuideBox(box, { filename, sizeBytes, externalUrl, isVideo
     actions.appendChild(saveBtn);
   }
 
+  const absUrl = new URL(externalUrl, location.origin).href;
   const link = document.createElement("a");
-  link.href = externalUrl;
-  link.target = "_blank";
-  link.rel = "noopener";
-  link.download = filename || "";
+  link.href = toSafariExternalHref(absUrl);
+  if (!isIOSDevice()) {
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.download = filename || "";
+  }
   link.className = readyFile ? "btn btn-glass btn-sm" : "btn btn-primary btn-sm";
-  link.textContent = isIOSDevice() ? "在 Safari 下载（显示 ↓ 进度）" : "重新下载文件";
+  link.textContent = isIOSDevice() ? "在 Safari 打开并下载" : "重新下载文件";
   actions.appendChild(link);
+
+  if (isIOSDevice()) {
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-glass btn-sm";
+    copyBtn.textContent = "复制下载直链";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(absUrl);
+        showToast("已复制直链！去 Safari 地址栏粘贴打开即可看到 ↓ 进度条下载", 4000);
+      } catch {
+        window.prompt("请全选复制下方链接到 Safari 地址栏打开：", absUrl);
+      }
+    });
+    actions.appendChild(copyBtn);
+  }
 }
 
 async function fetchFileWithProgressBox(url, filename, fallbackMime, progressBox) {
