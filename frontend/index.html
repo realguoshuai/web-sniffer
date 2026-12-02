@@ -6,20 +6,27 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="SaveFlow" />
-  <meta name="theme-color" content="#F2F4F8" />
-  <title>SaveFlow · 网页媒体与文件嗅探</title>
+  <meta id="theme-color-meta" name="theme-color" content="#F5F7FC" />
+  <title>SaveFlow · 网页资源嗅探</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
+  <!-- Ambient Aurora Backdrop -->
+  <div class="aurora-bg" aria-hidden="true">
+    <div class="aurora-orb orb-1"></div>
+    <div class="aurora-orb orb-2"></div>
+    <div class="aurora-orb orb-3"></div>
+  </div>
+
   <!-- PIN Auth Overlay -->
   <div id="auth-overlay" class="overlay hidden" role="dialog" aria-modal="true">
-    <div class="auth-card">
+    <div class="glass-card auth-card">
       <img src="/icon.svg" alt="SaveFlow" class="auth-logo" />
-      <h2>SaveFlow 私有嗅探</h2>
-      <p class="muted">请输入访问口令解锁使用</p>
+      <h2>SaveFlow</h2>
+      <p class="muted">私有空间已锁定，请输入访问口令</p>
       <form id="auth-form">
         <input
           id="pin-input"
@@ -40,69 +47,97 @@
     <header class="top-bar">
       <div class="brand">
         <img src="/icon.svg" alt="SaveFlow" class="brand-icon" />
-        <div>
+        <div class="brand-copy">
           <h1>SaveFlow</h1>
-          <span class="subtitle">视频 · 音频 · 图片 · 文档全能嗅探</span>
+          <span class="subtitle">全能网页媒体与文件嗅探</span>
         </div>
       </div>
-      <button id="logout-btn" class="icon-btn hidden" title="锁定退出" aria-label="锁定退出">🔒</button>
+      <div class="top-actions">
+        <button id="theme-toggle-btn" class="glass-icon-btn" type="button" title="切换浅色/深色模式" aria-label="切换主题">
+          <svg id="theme-icon-sun" class="svg-ico hidden" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+          <svg id="theme-icon-moon" class="svg-ico" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button id="logout-btn" class="glass-icon-btn hidden" type="button" title="锁定退出" aria-label="锁定退出">
+          <svg class="svg-ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="3"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </button>
+      </div>
     </header>
 
     <main class="content">
-      <!-- Input Card -->
-      <section class="card input-card">
-        <div class="input-row">
+      <!-- Spotlight Command Card -->
+      <section class="glass-card command-card">
+        <div class="url-capsule">
+          <svg class="svg-ico url-prefix-ico" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
           <input
             id="url-input"
             type="url"
             inputmode="url"
-            placeholder="粘贴网页链接、视频分享文案或文件直链 (PDF/ZIP)"
+            placeholder="粘贴网页链接、视频文案、小说目录或文件直链"
             autocomplete="off"
             autocorrect="off"
             autocapitalize="off"
             spellcheck="false"
           />
-          <button id="clear-btn" class="clear-btn hidden" type="button" aria-label="清空">✕</button>
+          <button id="clear-btn" class="clear-btn hidden" type="button" aria-label="清空">
+            <svg class="svg-ico-xs" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
         </div>
 
         <div class="cta-row">
           <button id="paste-sniff-btn" class="btn btn-primary" type="button">
-            <span>📋</span> 粘贴并嗅探
+            <svg class="svg-ico" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+            <span>粘贴并嗅探</span>
           </button>
-          <button id="sniff-btn" class="btn btn-secondary" type="button">
-            开始嗅探
+          <button id="sniff-btn" class="btn btn-glass" type="button">
+            <svg class="svg-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+            <span>开始嗅探</span>
           </button>
         </div>
 
-        <div class="sub-cta-row">
-          <label class="toggle-chip">
-            <input id="mobile-mode-toggle" type="checkbox" />
-            <span>模拟手机页面</span>
+        <div class="tool-strip">
+          <label class="ios-switch-label">
+            <span class="ios-switch">
+              <input id="mobile-mode-toggle" type="checkbox" />
+              <span class="ios-slider"></span>
+            </span>
+            <span>手机视图</span>
           </label>
-          <div class="sub-cta-buttons">
-            <button id="novel-btn" class="btn btn-ghost btn-xs" type="button">
-              📚 小说抓包
+
+          <div class="tool-pills">
+            <button id="novel-btn" class="tool-pill" type="button">
+              <svg class="svg-ico-sm" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              <span>小说抓包</span>
             </button>
-            <button id="screenshot-btn" class="btn btn-ghost btn-xs" type="button">
-              📸 长截图
+            <button id="screenshot-btn" class="tool-pill" type="button">
+              <svg class="svg-ico-sm" viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              <span>长截图</span>
+            </button>
+            <button id="cookie-toggle-btn" class="tool-pill" type="button" aria-expanded="false">
+              <svg class="svg-ico-sm" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+              <span>Cookie</span>
             </button>
           </div>
         </div>
 
-        <details class="advanced-box">
-          <summary>高级：自定义 Cookie（访问自己已登录的站点）</summary>
+        <div id="cookie-drawer" class="cookie-drawer hidden">
           <textarea
             id="custom-cookie-input"
             rows="2"
-            placeholder="粘贴目标站点的 Cookie 字符串（如 sessionid=xxx; token=yyy）。仅本次内存透传，绝不保存或记录日志。"
+            placeholder="可选：粘贴你已登录站点的 Cookie（仅本次请求内存透传，绝不保存或记录日志）"
             spellcheck="false"
           ></textarea>
-        </details>
+        </div>
       </section>
 
-      <!-- Loading State -->
-      <section id="loading-panel" class="card loading-card hidden">
-        <div class="spinner"></div>
+      <!-- Sonar Pulse Loading State -->
+      <section id="loading-panel" class="glass-card loading-card hidden">
+        <div class="radar-wrap" aria-hidden="true">
+          <span class="radar-ring r1"></span>
+          <span class="radar-ring r2"></span>
+          <div class="radar-core">
+            <svg class="svg-ico" viewBox="0 0 24 24"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/></svg>
+          </div>
+        </div>
         <div class="loading-text">
           <strong id="loading-title">正在深度嗅探网页资源...</strong>
           <p id="loading-sub" class="muted">自动分流大站解析、小众网页抓包与文件识别</p>
@@ -111,32 +146,39 @@
 
       <!-- Result Panel -->
       <section id="result-panel" class="hidden">
-        <div class="result-meta card">
+        <div class="glass-card result-meta">
           <div class="result-title-row">
             <h2 id="result-page-title"></h2>
-            <span id="result-elapsed" class="badge"></span>
+            <span id="result-elapsed" class="pill-tag"></span>
           </div>
           <p id="result-page-url" class="muted url-truncate"></p>
           <div id="result-warnings" class="warnings hidden"></div>
           <div id="novel-hint-banner" class="novel-hint-banner hidden">
-            <span id="novel-hint-text"></span>
+            <div class="novel-hint-copy">
+              <svg class="svg-ico" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              <span id="novel-hint-text"></span>
+            </div>
             <button id="novel-hint-btn" class="btn btn-primary btn-xs" type="button">打包 TXT / EPUB</button>
           </div>
         </div>
 
-        <!-- 4-Tab Bar -->
+        <!-- iOS 18 Segmented Tab Bar -->
         <div class="tabs-bar">
           <button class="tab-btn active" data-tab="videos" type="button">
-            视频 <span id="video-count" class="count-pill">0</span>
+            <span>视频</span>
+            <span id="video-count" class="count-pill">0</span>
           </button>
           <button class="tab-btn" data-tab="audios" type="button">
-            音频 <span id="audio-count" class="count-pill">0</span>
+            <span>音频</span>
+            <span id="audio-count" class="count-pill">0</span>
           </button>
           <button class="tab-btn" data-tab="images" type="button">
-            图片 <span id="image-count" class="count-pill">0</span>
+            <span>图片</span>
+            <span id="image-count" class="count-pill">0</span>
           </button>
           <button class="tab-btn" data-tab="files" type="button">
-            文件 <span id="file-count" class="count-pill">0</span>
+            <span>文件</span>
+            <span id="file-count" class="count-pill">0</span>
           </button>
         </div>
 
@@ -144,7 +186,9 @@
         <div id="videos-pane" class="tab-pane">
           <div id="videos-list" class="item-list"></div>
           <div id="videos-empty" class="empty-state hidden">
-            未检测到可提取的视频资源（可尝试切换“模拟手机页面”后重新嗅探）
+            <svg class="empty-ico" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 9l5 3-5 3V9z"/></svg>
+            <p>未检测到可提取的视频资源</p>
+            <span class="muted">可尝试开启「手机视图」后重新嗅探</span>
           </div>
         </div>
 
@@ -152,15 +196,20 @@
         <div id="audios-pane" class="tab-pane hidden">
           <div id="audios-list" class="item-list"></div>
           <div id="audios-empty" class="empty-state hidden">
-            未检测到独立音频流（若需提取视频声音，可在「视频」栏点击「提 MP3」）
+            <svg class="empty-ico" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            <p>未检测到独立音频流</p>
+            <span class="muted">若需提取视频原声，可在「视频」栏点击「提 MP3」</span>
           </div>
         </div>
 
         <!-- Images Pane -->
         <div id="images-pane" class="tab-pane hidden">
           <div class="gallery-toolbar">
-            <label class="toggle-chip">
-              <input id="filter-small-toggle" type="checkbox" checked />
+            <label class="ios-switch-label">
+              <span class="ios-switch ios-switch-sm">
+                <input id="filter-small-toggle" type="checkbox" checked />
+                <span class="ios-slider"></span>
+              </span>
               <span>仅看高清大图 (≥150px)</span>
             </label>
             <div class="toolbar-actions">
@@ -170,7 +219,8 @@
           </div>
           <div id="images-grid" class="image-grid"></div>
           <div id="images-empty" class="empty-state hidden">
-            未检测到符合条件的图片
+            <svg class="empty-ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+            <p>未检测到符合条件的图片</p>
           </div>
         </div>
 
@@ -178,37 +228,41 @@
         <div id="files-pane" class="tab-pane hidden">
           <div id="files-list" class="item-list"></div>
           <div id="files-empty" class="empty-state hidden">
-            未检测到 PDF、压缩包或可下载文档（也可直接粘贴文件直链秒识别）
+            <svg class="empty-ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+            <p>未检测到 PDF、压缩包或电子书文件</p>
+            <span class="muted">也支持直接粘贴文件直链秒速识别下载</span>
           </div>
         </div>
       </section>
 
       <!-- History Panel -->
-      <section id="history-panel" class="card history-card hidden">
+      <section id="history-panel" class="glass-card history-card hidden">
         <div class="section-head">
-          <h3>最近嗅探</h3>
+          <h3>最近记录</h3>
           <button id="clear-history-btn" class="text-btn danger" type="button">清空</button>
         </div>
         <ul id="history-list" class="history-list"></ul>
       </section>
     </main>
 
-    <!-- Sticky Batch Bar for Selected Images -->
+    <!-- Floating Dynamic Island Batch Bar -->
     <div id="batch-bar" class="batch-bar hidden">
       <span id="batch-count" class="batch-count">已选 0 张</span>
       <div class="batch-actions">
         <button id="batch-photos-btn" class="btn btn-primary btn-sm" type="button">存到相册</button>
-        <button id="batch-zip-btn" class="btn btn-secondary btn-sm" type="button">打包 ZIP</button>
+        <button id="batch-zip-btn" class="btn btn-glass btn-sm" type="button">打包 ZIP</button>
       </div>
     </div>
   </div>
 
-  <!-- Media Preview Modal -->
+  <!-- Immersive Lightbox Preview Modal -->
   <div id="preview-modal" class="overlay hidden" role="dialog" aria-modal="true">
-    <div class="modal-box">
+    <div class="glass-modal modal-box">
       <div class="modal-head">
         <span id="modal-title" class="modal-title"></span>
-        <button id="modal-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+        <button id="modal-close" class="glass-icon-btn btn-close-sm" type="button" aria-label="关闭">
+          <svg class="svg-ico-sm" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
       </div>
       <div id="modal-body" class="modal-body"></div>
       <div id="modal-footer" class="modal-footer"></div>
@@ -217,21 +271,23 @@
 
   <!-- Novel Packaging Modal -->
   <div id="novel-modal" class="overlay hidden" role="dialog" aria-modal="true">
-    <div class="modal-box novel-box">
+    <div class="glass-modal modal-box novel-box">
       <div class="modal-head">
         <span id="novel-modal-title" class="modal-title">小说目录解析</span>
-        <button id="novel-modal-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+        <button id="novel-modal-close" class="glass-icon-btn btn-close-sm" type="button" aria-label="关闭">
+          <svg class="svg-ico-sm" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
       </div>
       <div class="novel-modal-content">
         <p id="novel-summary" class="novel-summary"></p>
         <div id="novel-range-row" class="novel-range-row">
           <label>
-            起始章
+            <span>起始章</span>
             <input id="novel-start-input" type="number" min="1" value="1" />
           </label>
           <span class="range-sep">至</span>
           <label>
-            结束章
+            <span>结束章</span>
             <input id="novel-end-input" type="number" min="1" value="1" />
           </label>
         </div>
@@ -239,13 +295,13 @@
         <div id="novel-progress-box" class="job-progress-box hidden"></div>
       </div>
       <div class="modal-footer">
-        <button id="novel-export-txt-btn" class="btn btn-secondary btn-sm" type="button">导出 UTF-8 TXT</button>
+        <button id="novel-export-txt-btn" class="btn btn-glass btn-sm" type="button">导出 UTF-8 TXT</button>
         <button id="novel-export-epub-btn" class="btn btn-primary btn-sm" type="button">导出 EPUB 图书</button>
       </div>
     </div>
   </div>
 
-  <!-- Toast -->
+  <!-- Floating Capsule Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script type="module" src="/static/app.js"></script>

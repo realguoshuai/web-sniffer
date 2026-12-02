@@ -1,8 +1,17 @@
 const HISTORY_KEY = "saveflow_history_v1";
+const THEME_KEY = "saveflow_theme_v1";
 const MIN_HD_DIMENSION = 150;
 const PHOTO_SHARE_WARN_BYTES = 200 * 1024 * 1024;
 const FILE_BANDWIDTH_WARN_BYTES = 200 * 1024 * 1024;
 const MAX_BATCH_SHARE_IMAGES = 20;
+
+const SVG = {
+  check: `<svg class="svg-ico-xs" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>`,
+  download: `<svg class="svg-ico-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>`,
+  video: `<svg class="svg-ico" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 9l5 3-5 3V9z"/></svg>`,
+  audio: `<svg class="svg-ico" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+  magnet: `<svg class="svg-ico" viewBox="0 0 24 24"><path d="M6 15v-2a6 6 0 1 1 12 0v2"/><path d="M6 15h4v4H6zM14 15h4v4h-4z"/></svg>`,
+};
 
 const state = {
   pinRequired: false,
@@ -11,12 +20,15 @@ const state = {
   selectedImageIds: new Set(),
   readyShareFiles: new Map(),
   readyBatchFiles: null,
-  // Map `${mediaId}:${jobKind}` -> finished job snapshot
   completedJobs: new Map(),
   novelSession: null,
 };
 
 const els = {
+  themeMeta: document.getElementById("theme-color-meta"),
+  themeToggleBtn: document.getElementById("theme-toggle-btn"),
+  themeIconSun: document.getElementById("theme-icon-sun"),
+  themeIconMoon: document.getElementById("theme-icon-moon"),
   authOverlay: document.getElementById("auth-overlay"),
   authForm: document.getElementById("auth-form"),
   pinInput: document.getElementById("pin-input"),
@@ -28,6 +40,8 @@ const els = {
   sniffBtn: document.getElementById("sniff-btn"),
   novelBtn: document.getElementById("novel-btn"),
   screenshotBtn: document.getElementById("screenshot-btn"),
+  cookieToggleBtn: document.getElementById("cookie-toggle-btn"),
+  cookieDrawer: document.getElementById("cookie-drawer"),
   mobileModeToggle: document.getElementById("mobile-mode-toggle"),
   customCookieInput: document.getElementById("custom-cookie-input"),
   loadingPanel: document.getElementById("loading-panel"),
@@ -85,6 +99,40 @@ const els = {
   novelExportEpubBtn: document.getElementById("novel-export-epub-btn"),
   toast: document.getElementById("toast"),
 };
+
+// Theme (Auto follow iOS system + manual override)
+function applyTheme(theme) {
+  const isDark = theme === "dark";
+  document.documentElement.dataset.theme = isDark ? "dark" : "light";
+  els.themeIconSun.classList.toggle("hidden", !isDark);
+  els.themeIconMoon.classList.toggle("hidden", isDark);
+  if (els.themeMeta) {
+    els.themeMeta.setAttribute("content", isDark ? "#090B12" : "#F5F7FC");
+  }
+}
+
+function initTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  if (saved === "dark" || saved === "light") {
+    applyTheme(saved);
+  } else {
+    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    applyTheme(prefersDark ? "dark" : "light");
+  }
+}
+
+els.themeToggleBtn.addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  localStorage.setItem(THEME_KEY, next);
+  applyTheme(next);
+});
+
+els.cookieToggleBtn.addEventListener("click", () => {
+  const open = els.cookieDrawer.classList.toggle("hidden") === false;
+  els.cookieToggleBtn.classList.toggle("active", open);
+  els.cookieToggleBtn.setAttribute("aria-expanded", String(open));
+  if (open) els.customCookieInput.focus();
+});
 
 let toastTimer = null;
 function showToast(message, durationMs = 2800) {
@@ -184,7 +232,7 @@ function renderHistory() {
         <div class="history-item-title"></div>
         <div class="history-item-url"></div>
       </div>
-      <span class="badge">嗅探</span>
+      <span class="badge badge-accent">复嗅</span>
     `;
     li.querySelector(".history-item-title").textContent = item.title;
     li.querySelector(".history-item-url").textContent = item.url;
@@ -251,7 +299,7 @@ async function runSniff(rawInput) {
     else switchTab("videos");
 
     showToast(
-      `完成：视频 ${result.videos.length} · 音频 ${result.audios.length} · 图片 ${result.images.length} · 文件 ${result.files.length}`
+      `嗅探完成：视频 ${result.videos.length} · 音频 ${result.audios.length} · 图片 ${result.images.length} · 文件 ${result.files.length}`
     );
   } catch (err) {
     showToast(err.message || "嗅探失败", 3600);
@@ -324,8 +372,8 @@ function renderResult() {
   if (res.novel_hint) {
     const h = res.novel_hint;
     els.novelHintText.textContent = h.has_more_pages
-      ? `📚 检测到连载小说《${h.title}》（支持自动抓取完整分页目录）`
-      : `📚 检测到连载小说《${h.title}》（约 ${h.chapter_count} 章）`;
+      ? `检测到连载小说《${h.title}》（支持完整分页目录）`
+      : `检测到连载小说《${h.title}》（约 ${h.chapter_count} 章）`;
     els.novelHintBanner.classList.remove("hidden");
   } else {
     els.novelHintBanner.classList.add("hidden");
@@ -341,9 +389,6 @@ function renderResult() {
   renderFiles(res.files);
 }
 
-/**
- * Run a backend async media job (hls_mp4 / ytdlp_mp4 / extract_mp3) with live SSE progress bar & cancel.
- */
 function runMediaJob(item, kind, progressHost) {
   const cacheKey = `${item.id}:${kind}`;
   const existing = state.completedJobs.get(cacheKey);
@@ -478,20 +523,25 @@ function renderVideos(videos) {
     if (video.duration) tags.push(`<span class="badge">${formatDuration(video.duration)}</span>`);
     if (video.size) tags.push(`<span class="badge">${formatBytes(video.size)}</span>`);
     if (video.direct_ok && !video.requires_job) {
-      tags.push(`<span class="badge badge-direct">可直连·0流量</span>`);
+      tags.push(`<span class="badge badge-direct">可直连 · 0流量</span>`);
     }
 
     card.innerHTML = `
-      <div class="media-name"></div>
-      <p class="media-source-url muted url-truncate"></p>
+      <div class="media-card-head">
+        <div class="type-tile tile-video">${SVG.video}</div>
+        <div class="media-info">
+          <div class="media-name"></div>
+          <p class="media-source-url muted url-truncate"></p>
+        </div>
+      </div>
       <div class="media-tags">${tags.join("")}</div>
       <div class="job-progress-box hidden"></div>
       <div class="video-player-wrap hidden"></div>
       <div class="video-actions">
-        <button class="btn btn-secondary btn-sm js-preview" type="button">预览</button>
+        <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
         <button class="btn btn-primary btn-sm js-photos" type="button">存到相册</button>
-        <button class="btn btn-secondary btn-sm js-file" type="button">${video.direct_ok && !video.requires_job ? "手机直下" : "存到文件"}</button>
-        <button class="btn btn-ghost btn-sm js-mp3" type="button">提 MP3</button>
+        <button class="btn btn-glass btn-sm js-file" type="button">${video.direct_ok && !video.requires_job ? "手机直下" : "存到文件"}</button>
+        <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
       </div>
     `;
     card.querySelector(".media-name").textContent = video.filename;
@@ -643,13 +693,14 @@ async function shareFilesToPhotos(files) {
 }
 
 async function handleSaveToPhotos(item, btn, progressBox = null) {
+  const isIconBtn = btn.classList.contains("img-quick-save");
   const cachedFile = state.readyShareFiles.get(item.id);
   if (cachedFile) {
     try {
       await shareFilesToPhotos([cachedFile]);
       state.readyShareFiles.delete(item.id);
       btn.classList.remove("btn-success", "ready");
-      btn.textContent = item.kind === "image" ? "存相册" : "存到相册";
+      if (!isIconBtn) btn.textContent = "存到相册";
       showToast("已调起系统分享，选择「存储视频/存储图像」即可");
       return;
     } catch (err) {
@@ -660,10 +711,10 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
   }
 
   if (item.size && item.size > PHOTO_SHARE_WARN_BYTES) {
-    showToast("视频超过 200MB，建议使用「存到文件」以免超出 iOS 网页内存限制", 4000);
+    showToast("视频超过 200MB，建议使用「手机直下 / 存到文件」以免超出 iOS 内存限制", 4000);
   }
 
-  const origText = btn.textContent;
+  const origHtml = btn.innerHTML;
   btn.disabled = true;
   try {
     let mediaUrl = `/api/media/${item.id}`;
@@ -677,25 +728,25 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
       mime = resolved.mime;
     }
 
-    btn.textContent = "拉取中...";
+    if (!isIconBtn) btn.textContent = "拉取中...";
     const file = await fetchUrlAsFile(mediaUrl, filename, mime, (pct) => {
-      btn.textContent = `拉取 ${pct}%`;
+      if (!isIconBtn) btn.textContent = `拉取 ${pct}%`;
     });
 
     try {
       await shareFilesToPhotos([file]);
       showToast("请在系统面板点击「存储视频 / 存储图像」");
-      btn.textContent = origText;
+      btn.innerHTML = origHtml;
     } catch (err) {
       if (err.name === "AbortError") {
-        btn.textContent = origText;
+        btn.innerHTML = origHtml;
         return;
       }
       if (err.name === "NotAllowedError") {
         state.readyShareFiles.set(item.id, file);
         btn.classList.add("btn-success", "ready");
-        btn.textContent = "已就绪·点此存相册";
-        showToast("文件已就绪，请再轻点一次按钮保存到相册", 3500);
+        if (!isIconBtn) btn.textContent = "已就绪 · 点此存相册";
+        showToast("文件已就绪，再轻点一次绿色按钮即可存入相册", 3500);
         return;
       }
       if (err.message === "UNSUPPORTED_SHARE") {
@@ -706,14 +757,14 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
           triggerNativeDownload(`${mediaUrl}?download=1`, filename);
           showToast("当前环境不支持直接存相册，已自动下载到「文件」", 3500);
         }
-        btn.textContent = origText;
+        btn.innerHTML = origHtml;
         return;
       }
       throw err;
     }
   } catch (err) {
     showToast(err.message || "保存失败", 3500);
-    btn.textContent = origText;
+    btn.innerHTML = origHtml;
   } finally {
     btn.disabled = false;
   }
@@ -772,18 +823,24 @@ function renderAudios(audios) {
     ];
     if (audio.duration) tags.push(`<span class="badge">${formatDuration(audio.duration)}</span>`);
     if (audio.size) tags.push(`<span class="badge">${formatBytes(audio.size)}</span>`);
+    if (audio.direct_ok && !audio.requires_job) tags.push(`<span class="badge badge-direct">可直连 · 0流量</span>`);
 
     card.innerHTML = `
-      <div class="media-name"></div>
-      <p class="media-source-url muted url-truncate"></p>
+      <div class="media-card-head">
+        <div class="type-tile tile-audio">${SVG.audio}</div>
+        <div class="media-info">
+          <div class="media-name"></div>
+          <p class="media-source-url muted url-truncate"></p>
+        </div>
+      </div>
       <div class="media-tags">${tags.join("")}</div>
       <div class="job-progress-box hidden"></div>
       ${audio.requires_job ? "" : `<audio class="audio-player" controls preload="metadata" src="/api/media/${audio.id}"></audio>`}
       <div class="pair-actions">
         <button class="btn btn-primary btn-sm js-audio-file" type="button">
-          ${audio.requires_job ? "提取并存 MP3" : "存到文件"}
+          ${audio.requires_job ? "提取并存 MP3" : audio.direct_ok ? "手机直下" : "存到文件"}
         </button>
-        <button class="btn btn-secondary btn-sm js-audio-share" type="button">系统分享</button>
+        <button class="btn btn-glass btn-sm js-audio-share" type="button">系统分享</button>
       </div>
     `;
     card.querySelector(".media-name").textContent = audio.filename;
@@ -796,6 +853,8 @@ function renderAudios(audios) {
     fileBtn.addEventListener("click", async () => {
       if (audio.requires_job) {
         await handleExtractMp3(audio, fileBtn, progressBox);
+      } else if (audio.direct_ok) {
+        triggerDirectPhoneDownload(audio.url, audio.filename);
       } else {
         handleSaveToFile(audio, fileBtn);
       }
@@ -819,7 +878,10 @@ function renderAudios(audios) {
         await shareFilesToPhotos([file]);
       } catch (err) {
         if (err.name !== "AbortError") {
-          showToast(err.message === "UNSUPPORTED_SHARE" ? "当前浏览器不支持分享文件，请点「存到文件」" : err.message, 3200);
+          showToast(
+            err.message === "UNSUPPORTED_SHARE" ? "当前浏览器不支持分享文件，请点「存到文件」" : err.message,
+            3200
+          );
         }
       } finally {
         shareBtn.disabled = false;
@@ -829,6 +891,18 @@ function renderAudios(audios) {
 
     els.audiosList.appendChild(card);
   }
+}
+
+function getFileTileMeta(extLower, isMagnet) {
+  if (isMagnet || extLower === "torrent") return { cls: "tile-magnet", content: isMagnet ? SVG.magnet : "BT" };
+  if (extLower === "pdf") return { cls: "tile-pdf", content: "PDF" };
+  if (["zip", "rar", "7z", "gz", "tgz", "tar", "bz2", "xz"].includes(extLower)) {
+    return { cls: "tile-archive", content: extLower.toUpperCase() };
+  }
+  if (["epub", "txt", "mobi", "azw3", "azw", "fb2", "md"].includes(extLower)) {
+    return { cls: "tile-ebook", content: extLower.toUpperCase() };
+  }
+  return { cls: "tile-file", content: (extLower || "FILE").toUpperCase().slice(0, 4) };
 }
 
 function renderFiles(files) {
@@ -843,40 +917,46 @@ function renderFiles(files) {
     const isTxt = extLower === "txt";
     const isPreviewable = ["pdf", "txt", "csv", "md"].includes(extLower);
     const isHuge = file.size && file.size > FILE_BANDWIDTH_WARN_BYTES;
+    const tile = getFileTileMeta(extLower, isMagnet);
 
     const tags = [
       `<span class="badge badge-accent">${(file.label || file.ext || "FILE").toUpperCase()}</span>`,
     ];
     if (file.size) tags.push(`<span class="badge">${formatBytes(file.size)}</span>`);
-    if (file.direct_ok && !isMagnet) tags.push(`<span class="badge badge-direct">可直连·0流量</span>`);
+    if (file.direct_ok && !isMagnet) tags.push(`<span class="badge badge-direct">可直连 · 0流量</span>`);
     if (isHuge && !file.direct_ok) tags.push(`<span class="badge badge-warn">大文件 · 注意云端流量</span>`);
 
     let actionsHtml = "";
     if (isMagnet) {
       actionsHtml = `
         <button class="btn btn-primary btn-sm js-file-copy" type="button">复制磁力链接</button>
-        <a class="btn btn-secondary btn-sm" href="${file.url}" style="text-decoration:none">唤起下载器</a>
+        <a class="btn btn-glass btn-sm" href="${file.url}" style="text-decoration:none">唤起下载器</a>
       `;
     } else if (isTxt) {
       actionsHtml = `
         <button class="btn btn-primary btn-sm js-file-utf8" type="button">转 UTF-8 存文件</button>
-        <button class="btn btn-secondary btn-sm js-file-direct-or-preview" type="button">${file.direct_ok ? "手机直下" : "在线阅读"}</button>
+        <button class="btn btn-glass btn-sm js-file-direct-or-preview" type="button">${file.direct_ok ? "手机直下" : "在线阅读"}</button>
       `;
     } else if (file.direct_ok) {
       actionsHtml = `
         <button class="btn btn-primary btn-sm js-file-direct" type="button">手机直下 (0流量)</button>
-        <button class="btn btn-secondary btn-sm js-file-dl" type="button">${isPreviewable ? "在线阅读" : "代理存文件"}</button>
+        <button class="btn btn-glass btn-sm js-file-dl" type="button">${isPreviewable ? "在线阅读" : "代理存文件"}</button>
       `;
     } else {
       actionsHtml = `
-        ${isPreviewable ? '<button class="btn btn-secondary btn-sm js-file-preview" type="button">在线阅读</button>' : '<button class="btn btn-secondary btn-sm js-file-copy" type="button">复制原链</button>'}
+        ${isPreviewable ? '<button class="btn btn-glass btn-sm js-file-preview" type="button">在线阅读</button>' : '<button class="btn btn-glass btn-sm js-file-copy" type="button">复制原链</button>'}
         <button class="btn btn-primary btn-sm js-file-dl" type="button">存到文件</button>
       `;
     }
 
     card.innerHTML = `
-      <div class="media-name"></div>
-      <p class="media-source-url muted url-truncate"></p>
+      <div class="media-card-head">
+        <div class="type-tile ${tile.cls}">${tile.content}</div>
+        <div class="media-info">
+          <div class="media-name"></div>
+          <p class="media-source-url muted url-truncate"></p>
+        </div>
+      </div>
       <div class="media-tags">${tags.join("")}</div>
       <div class="pair-actions">${actionsHtml}</div>
     `;
@@ -954,20 +1034,14 @@ function renderImages() {
 
     const dimText = img.width && img.height ? `${img.width}×${img.height}` : img.ext.toUpperCase();
     card.innerHTML = `
-      <div class="img-thumb-wrap">
-        <img loading="lazy" referrerpolicy="no-referrer" alt="" />
-        <button class="img-select-btn" type="button" aria-label="选择">${selected ? "✓" : ""}</button>
-        <span class="img-dim-badge">${dimText}</span>
-      </div>
-      <div class="img-actions">
-        <button class="img-mini-btn primary js-img-photos" type="button">存相册</button>
-        <button class="img-mini-btn js-img-file" type="button">存文件</button>
-      </div>
+      <img loading="lazy" referrerpolicy="no-referrer" alt="" />
+      <button class="img-select-btn" type="button" aria-label="选择">${selected ? SVG.check : ""}</button>
+      <span class="img-dim-badge">${dimText}</span>
+      <button class="img-quick-save" type="button" title="存到相册" aria-label="存到相册">${SVG.download}</button>
     `;
 
     const thumb = card.querySelector("img");
     const proxyUrl = `/api/media/${img.id}`;
-    // Load directly from HTTPS origin first (0 server bandwidth!); fall back to server proxy on hotlink block.
     if (img.source !== "screenshot" && /^https:\/\//i.test(img.url)) {
       thumb.addEventListener(
         "error",
@@ -984,17 +1058,14 @@ function renderImages() {
     }
     thumb.addEventListener("click", () => openImageModal(img));
 
-    const selectBtn = card.querySelector(".img-select-btn");
-    selectBtn.addEventListener("click", (e) => {
+    card.querySelector(".img-select-btn").addEventListener("click", (e) => {
       e.stopPropagation();
       toggleImageSelection(img.id);
     });
 
-    card.querySelector(".js-img-photos").addEventListener("click", (e) => {
+    card.querySelector(".img-quick-save").addEventListener("click", (e) => {
+      e.stopPropagation();
       handleSaveToPhotos(img, e.currentTarget);
-    });
-    card.querySelector(".js-img-file").addEventListener("click", (e) => {
-      handleSaveToFile(img, e.currentTarget);
     });
 
     els.imagesGrid.appendChild(card);
@@ -1159,7 +1230,7 @@ function openImageModal(img) {
   photosBtn.addEventListener("click", () => handleSaveToPhotos(img, photosBtn));
 
   const fileBtn = document.createElement("button");
-  fileBtn.className = "btn btn-secondary btn-sm";
+  fileBtn.className = "btn btn-glass btn-sm";
   fileBtn.textContent = "存到文件";
   fileBtn.addEventListener("click", () => handleSaveToFile(img, fileBtn));
 
@@ -1180,7 +1251,7 @@ async function runNovelInspect() {
   }
   els.urlInput.value = url;
   syncClearButton();
-  setBusy(true, "正在解析小说目录与编码...", "自动识别 GBK / UTF-8 编码与章节列表");
+  setBusy(true, "正在解析小说完整目录...", "自动识别 GBK / UTF-8 编码并合并分页目录");
   try {
     const cookie = els.customCookieInput.value.trim();
     const info = await apiJson("/api/novel/inspect", {
@@ -1211,7 +1282,7 @@ function openNovelModal(info) {
   els.novelEndInput.value = String(Math.min(total, maxBatch));
 
   if (info.mode === "book" && total > 1) {
-    els.novelSummary.textContent = `已识别连载目录 · 共 ${total} 章（单次最多打包 ${maxBatch} 章）`;
+    els.novelSummary.textContent = `已识别完整目录 · 共 ${total} 章（单次最多打包 ${maxBatch} 章）`;
     els.novelRangeRow.classList.remove("hidden");
     const first = info.chapters.slice(0, 3).map((c) => `${c.index}. ${c.title}`);
     const tail = total > 4 ? ["...", `${total}. ${info.chapters[total - 1].title}`] : [];
@@ -1308,7 +1379,7 @@ async function runNovelExport(format) {
     });
 
     triggerNativeDownload(`${finished.download_url}?download=1`, finished.filename);
-    showToast(`${finished.filename} 已开始下载（EPUB 可在「文件」中直接导入 iPhone 图书）`, 4000);
+    showToast(`${finished.filename} 已开始下载（EPUB 可在「文件」中导入 iPhone 图书）`, 4000);
   } catch (err) {
     showToast(err.message || "小说打包失败", 3600);
   } finally {
@@ -1381,13 +1452,6 @@ els.novelBtn.addEventListener("click", () => runNovelInspect());
 els.novelHintBtn.addEventListener("click", () => runNovelInspect());
 els.screenshotBtn.addEventListener("click", () => runScreenshot());
 
-els.novelModalClose.addEventListener("click", closeNovelModal);
-els.novelModal.addEventListener("click", (e) => {
-  if (e.target === els.novelModal) closeNovelModal();
-});
-els.novelExportTxtBtn.addEventListener("click", () => runNovelExport("txt"));
-els.novelExportEpubBtn.addEventListener("click", () => runNovelExport("epub"));
-
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
@@ -1420,11 +1484,19 @@ els.previewModal.addEventListener("click", (e) => {
   if (e.target === els.previewModal) closeModal();
 });
 
+els.novelModalClose.addEventListener("click", closeNovelModal);
+els.novelModal.addEventListener("click", (e) => {
+  if (e.target === els.novelModal) closeNovelModal();
+});
+els.novelExportTxtBtn.addEventListener("click", () => runNovelExport("txt"));
+els.novelExportEpubBtn.addEventListener("click", () => runNovelExport("epub"));
+
 els.clearHistoryBtn.addEventListener("click", () => {
   localStorage.removeItem(HISTORY_KEY);
   renderHistory();
 });
 
 // Boot
+initTheme();
 renderHistory();
 checkAuth().catch((err) => showToast(err.message || "初始化失败", 3500));
