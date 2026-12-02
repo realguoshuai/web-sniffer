@@ -459,6 +459,21 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
 
+        if self.path == "/short-bili":
+            self.send_response(302)
+            self.send_header("Location", "/video/BV1demo123/")
+            self.end_headers()
+            return
+
+        if self.path == "/video/BV1demo123/":
+            html = b"<!doctype html><html><head><title>Bili Demo</title></head><body><h1>Demo</h1></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -979,6 +994,65 @@ def test_zhihu_not_misclassified_as_novel_and_403_falls_back_to_browser(
         txt = dl.content.decode("utf-8")
         assert "深度技术长文回答" in txt
         assert "浏览器渲染兜底" in txt
+
+
+def test_shortlink_redirect_expands_before_ytdlp_probe_and_ignores_fawkes_zip(
+    tmp_path: Path, mock_site_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.sniffer as sniffer_mod
+    from backend.ytdlp_engine import YtDlpExtractedItem, YtDlpResult
+
+    seen_urls: list[str] = []
+
+    async def fake_probe(url: str, *, custom_cookie: str | None = None, timeout_seconds: float = 15.0):
+        seen_urls.append(url)
+        if "/video/BV1demo123/" in url:
+            return YtDlpResult(
+                extractor="BiliBili",
+                title="短链展开测试视频",
+                page_url=url,
+                videos=[
+                    YtDlpExtractedItem(
+                        kind="video",
+                        url=url,
+                        page_url=url,
+                        mime="video/mp4",
+                        ext="mp4",
+                        label="720p · BiliBili",
+                        ytdlp_format="bestvideo[height<=720]+bestaudio/best",
+                        size=5_000_000,
+                        width=720,
+                        height=720,
+                        duration=60.0,
+                    )
+                ],
+            )
+        return None
+
+    monkeypatch.setattr(sniffer_mod, "probe_with_ytdlp", fake_probe)
+
+    # 1. Internal CDN config bundle zip must be ignored by classifier.
+    assert (
+        sniffer_mod._classify_response(
+            "https://i0.hdslb.com/bfs/fawkes/config/prod/web_main_223_1796119125992.zip",
+            "application/zip",
+            "",
+        )
+        is None
+    )
+
+    # 2. 302 shortlink must expand to /video/BV1demo123/ before probe_with_ytdlp is called.
+    cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin123"}).status_code == 200
+        res = client.post("/api/sniff", json={"url": f"{mock_site_url}short-bili"})
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert any("/video/BV1demo123/" in u for u in seen_urls), f"Expected expanded URL in {seen_urls}"
+        assert len(data["videos"]) == 1
+        assert data["videos"][0]["label"] == "720p · BiliBili"
+
 
 
 

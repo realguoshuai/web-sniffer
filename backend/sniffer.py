@@ -115,7 +115,7 @@ IGNORED_SEO_TXT_RE = re.compile(
     re.IGNORECASE,
 )
 IGNORED_TRACKING_PATH_RE = re.compile(
-    r"/(?:beacon|collect|telemetry|analytics|pixel|ping|metrics|track|event|log)(?:/|$|\.)",
+    r"(?:/(?:beacon|collect|telemetry|analytics|pixel|ping|metrics|track|event|log)(?:/|$|\.)|/bfs/fawkes/config/)",
     re.IGNORECASE,
 )
 ANTIBOT_TITLE_HINTS = (
@@ -734,8 +734,12 @@ class SnifferEngine:
 
     async def _probe_direct_url(
         self, url: str, *, ua: str, custom_cookie: str | None, started: float
-    ) -> SniffResult | None:
-        """Fast-path when user directly pastes a downloadable file/media URL (PDF/ZIP/MP4/MP3/M3U8)."""
+    ) -> tuple[SniffResult | None, str]:
+        """
+        Fast-path when user directly pastes a downloadable file/media URL (PDF/ZIP/MP4/MP3/M3U8),
+        while also expanding HTTP 301/302 short-links (e.g. b23.tv, v.douyin.com, t.co) safely
+        so yt-dlp receives the resolved platform URL.
+        """
         req_headers = {"User-Agent": ua, "Range": "bytes=0-1023"}
         if custom_cookie:
             req_headers["Cookie"] = custom_cookie
@@ -756,17 +760,17 @@ class SnifferEngine:
                         location = resp.headers.get("location")
                         await resp.aclose()
                         if not location:
-                            return None
+                            return None, current_url
                         current_url = urljoin(current_url, location)
                         continue
                     try:
                         if resp.status_code >= 400:
-                            return None
+                            return None, current_url
                         ct = resp.headers.get("content-type", "")
                         cd = resp.headers.get("content-disposition", "")
                         classified = _classify_response(current_url, ct, cd)
                         if not classified:
-                            return None
+                            return None, current_url
 
                         kind, is_hls = classified
                         lower_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -808,20 +812,23 @@ class SnifferEngine:
                         )
                         self._store.register(item, store_headers)
                         elapsed_ms = int((time.perf_counter() - started) * 1000)
-                        return SniffResult(
-                            page_url=current_url,
-                            page_title=item.filename,
-                            elapsed_ms=elapsed_ms,
-                            videos=[item] if kind == "video" else [],
-                            audios=[item] if kind == "audio" else [],
-                            images=[item] if kind == "image" else [],
-                            files=[item] if kind == "file" else [],
+                        return (
+                            SniffResult(
+                                page_url=current_url,
+                                page_title=item.filename,
+                                elapsed_ms=elapsed_ms,
+                                videos=[item] if kind == "video" else [],
+                                audios=[item] if kind == "audio" else [],
+                                images=[item] if kind == "image" else [],
+                                files=[item] if kind == "file" else [],
+                            ),
+                            current_url,
                         )
                     finally:
                         await resp.aclose()
         except Exception:
-            return None
-        return None
+            return None, current_url
+        return None, current_url
 
     async def sniff(
         self,
@@ -838,15 +845,15 @@ class SnifferEngine:
         ua = MOBILE_UA if mobile_mode else DESKTOP_UA
         clean_cookie = (custom_cookie or "").strip() or None
 
-        # 1. Direct downloadable file / media link fast-path (no browser needed).
-        direct = await self._probe_direct_url(
+        # 1. Direct downloadable file / media link fast-path + SSRF-safe short-link expansion.
+        direct, resolved_url = await self._probe_direct_url(
             validated_url, ua=ua, custom_cookie=clean_cookie, started=started
         )
         if direct is not None:
             return direct
 
-        # 2. Dedicated platform fast-path via yt-dlp (non-generic extractors only).
-        ytdlp_res = await probe_with_ytdlp(validated_url, custom_cookie=clean_cookie)
+        # 2. Dedicated platform fast-path via yt-dlp (non-generic extractors on resolved URL).
+        ytdlp_res = await probe_with_ytdlp(resolved_url, custom_cookie=clean_cookie)
         if ytdlp_res is not None:
             return self._register_ytdlp_result(
                 ytdlp_res, ua=ua, custom_cookie=clean_cookie, started=started
@@ -854,12 +861,21 @@ class SnifferEngine:
 
         # 3. Universal Playwright deep sniffer for niche / general websites.
         async with self._semaphore:
-            return await self._sniff_isolated(
-                validated_url,
+            pw_res = await self._sniff_isolated(
+                resolved_url,
                 mobile_mode=mobile_mode,
                 custom_cookie=clean_cookie,
                 started=started,
             )
+
+        # 4. If Playwright followed a JS/meta redirect to a dedicated platform URL and found no video, retry yt-dlp.
+        if not pw_res.videos and pw_res.page_url and pw_res.page_url != resolved_url:
+            ytdlp_fallback = await probe_with_ytdlp(pw_res.page_url, custom_cookie=clean_cookie)
+            if ytdlp_fallback is not None:
+                return self._register_ytdlp_result(
+                    ytdlp_fallback, ua=ua, custom_cookie=clean_cookie, started=started
+                )
+        return pw_res
 
     def _register_ytdlp_result(
         self,
