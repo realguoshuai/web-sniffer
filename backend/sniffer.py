@@ -647,16 +647,29 @@ class SnifferEngine:
             if self._browser and self._browser.is_connected():
                 return self._browser
             self._playwright = await async_playwright().start()
-            self._browser = await self._playwright.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-blink-features=AutomationControlled",
-                    "--autoplay-policy=no-user-gesture-required",
-                ],
+            launch_args = [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+                "--autoplay-policy=no-user-gesture-required",
+            ]
+            # Try Playwright's bundled Chromium first; fall back to system Edge/Chrome on portable Windows builds.
+            candidates: list[str | None] = [None, "msedge", "chrome"]
+            last_exc: Exception | None = None
+            for channel in candidates:
+                try:
+                    kwargs: dict[str, Any] = {"headless": True, "args": launch_args}
+                    if channel:
+                        kwargs["channel"] = channel
+                    self._browser = await self._playwright.chromium.launch(**kwargs)
+                    logger.info("Playwright browser launched (channel=%s)", channel or "bundled")
+                    return self._browser
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+            raise RuntimeError(
+                f"无法启动浏览器内核（请确认系统已安装 Microsoft Edge 或 Chrome）: {last_exc}"
             )
-            return self._browser
 
     async def shutdown(self) -> None:
         async with self._browser_lock:

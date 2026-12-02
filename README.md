@@ -25,3 +25,14 @@
    - `SESSION_SECRET`：32 位以上随机字符串（保证休眠唤醒后 iPhone 30 天内免重登）
 3. 在 **Settings → Networking → Public Networking** 点击 **Generate Domain** 生成永久 HTTPS 链接；
 4. 用 iPhone Safari 打开该链接 → **分享 → 添加到主屏幕** 即可作为桌面 App 使用。
+
+## 打包 Windows 绿色便携版（免安装、可复制到任意 Win10/11 电脑）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+```
+
+构建产物位于：
+- `dist\SaveFlow\`（绿色免安装文件夹，双击 `SaveFlow.exe` 自动以独立桌面窗口启动，内置 `ffmpeg.exe`，自动调用目标电脑系统自带 Edge/Chrome 内核）
+- `dist\SaveFlow-Windows-Portable.zip`（可直接复制/发送给其他 Windows 电脑解压即用）
+

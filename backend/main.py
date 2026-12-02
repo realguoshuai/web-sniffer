@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -27,7 +28,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "sniffer_session"
-FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+_BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+FRONTEND_DIR = _BUNDLE_ROOT / "frontend"
 
 
 class LoginRequest(BaseModel):
