@@ -849,5 +849,65 @@ def test_mobile_novel_paginated_toc_onclick_subpages_and_sitemap_filtered(
         assert "本章未完" not in txt
 
 
+def test_desktop_launcher_env_profile_and_early_exit_lifecycle(tmp_path: Path) -> None:
+    import desktop_launcher as dl
+
+    # 1. _clean_browser_env strips PyInstaller exe_dir/_MEIPASS and Python vars from child browser env.
+    exe_dir = tmp_path / "SaveFlow"
+    meipass = exe_dir / "_internal"
+    sys_dir = tmp_path / "System32"
+    raw_env = {
+        "PATH": f"{exe_dir};{meipass};{sys_dir}",
+        "_MEIPASS2": str(meipass),
+        "PYTHONHOME": str(meipass),
+        "PYTHONPATH": str(exe_dir),
+        "SYSTEMROOT": r"C:\Windows",
+    }
+    cleaned = dl._clean_browser_env(base_env=raw_env, exe_dir=exe_dir, meipass=meipass)
+    assert "_MEIPASS2" not in cleaned
+    assert "PYTHONHOME" not in cleaned
+    assert "PYTHONPATH" not in cleaned
+    assert str(sys_dir) in cleaned["PATH"]
+    assert str(exe_dir) not in cleaned["PATH"]
+    assert str(meipass) not in cleaned["PATH"]
+
+    # 2. _resolve_profile_dir skips unwritable candidates (simulated via file collision) and falls back cleanly.
+    blocked_local = tmp_path / "blocked_file"
+    blocked_local.write_text("not a directory", encoding="utf-8")
+    good_temp = tmp_path / "good_temp"
+    good_temp.mkdir()
+    chosen, fell_back = dl._resolve_profile_dir(
+        local_app_data=str(blocked_local),
+        temp_dir=str(good_temp),
+        exe_dir=exe_dir,
+    )
+    assert chosen == good_temp / "SaveFlow-AppProfile"
+    assert chosen.is_dir()
+    assert fell_back is False
+
+    # 3. DesktopSessionTracker must NOT shut down when app_proc exits early (Edge Startup Boost handoff).
+    tracker = dl.DesktopSessionTracker(started_at=100.0)
+    # Browser launcher PID exits 0.5s after launch before page connects -> must stay alive!
+    assert tracker.should_shutdown(now=100.5, app_proc_alive=False, disconnect_grace_sec=4.0, startup_timeout_sec=25.0) is False
+    # Page opens and establishes SSE heartbeat -> stays alive even though launcher PID is gone.
+    tracker.connect()
+    assert tracker.should_shutdown(now=130.0, app_proc_alive=False, disconnect_grace_sec=4.0, startup_timeout_sec=25.0) is False
+    # Page refreshes (F5): disconnects briefly at t=131.0, must NOT shut down during 4s grace window.
+    tracker.disconnect(now=131.0)
+    assert tracker.should_shutdown(now=133.0, app_proc_alive=False, disconnect_grace_sec=4.0, startup_timeout_sec=25.0) is False
+    # Reconnects after F5 -> stays alive.
+    tracker.connect()
+    assert tracker.should_shutdown(now=140.0, app_proc_alive=False, disconnect_grace_sec=4.0, startup_timeout_sec=25.0) is False
+    # User closes window -> disconnects at t=141.0 -> shuts down cleanly after 4s grace period.
+    tracker.disconnect(now=141.0)
+    assert tracker.should_shutdown(now=145.1, app_proc_alive=False, disconnect_grace_sec=4.0, startup_timeout_sec=25.0) is True
+
+    # 4. If no window ever connects and launcher PID is gone, shut down after startup_timeout_sec (no zombie).
+    orphan = dl.DesktopSessionTracker(started_at=200.0)
+    assert orphan.should_shutdown(now=224.0, app_proc_alive=False, startup_timeout_sec=25.0) is False
+    assert orphan.should_shutdown(now=226.0, app_proc_alive=False, startup_timeout_sec=25.0) is True
+
+
+
 
 

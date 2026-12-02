@@ -1496,7 +1496,23 @@ els.clearHistoryBtn.addEventListener("click", () => {
   renderHistory();
 });
 
+function initDesktopHeartbeat() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("desktop") !== "1" || typeof EventSource === "undefined") return;
+  const es = new EventSource("/api/desktop/heartbeat");
+  const closeStream = () => {
+    try {
+      es.close();
+    } catch {
+      // Ignore close errors during unload.
+    }
+  };
+  window.addEventListener("pagehide", closeStream);
+  window.addEventListener("beforeunload", closeStream);
+}
+
 // Boot
+initDesktopHeartbeat();
 initTheme();
 renderHistory();
 checkAuth().catch((err) => showToast(err.message || "初始化失败", 3500));
