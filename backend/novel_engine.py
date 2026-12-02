@@ -9,7 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable
+from typing import Awaitable, Callable
 from urllib.parse import urljoin, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
@@ -47,7 +47,7 @@ ONCLICK_URL_RE = re.compile(
     re.IGNORECASE,
 )
 FULL_TOC_LINK_RE = re.compile(
-    r"(?:全部章节|完整目录|章节目录|全部目录|查看全部|展开全部|章节列表)",
+    r"(?:全部章节|完整目录|章节目录|全部目录|章节列表|查看全部章节|展开全部章节|完整章节)",
     re.IGNORECASE,
 )
 TOC_PAGE_OPT_RE = re.compile(
@@ -72,9 +72,16 @@ class ChapterLink:
     index: int
     title: str
     url: str
+    cached_paragraphs: list[str] | None = None
 
     def to_dict(self) -> dict:
         return {"index": self.index, "title": self.title, "url": self.url}
+
+
+class _FetchHttpError(RuntimeError):
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"源站返回 HTTP {status_code}")
 
 
 @dataclass
@@ -393,7 +400,14 @@ def parse_novel_directory(
         mode="single",
         title=single_title or book_title,
         page_url=page_url,
-        chapters=[ChapterLink(index=1, title=single_title or book_title, url=page_url)],
+        chapters=[
+            ChapterLink(
+                index=1,
+                title=single_title or book_title,
+                url=page_url,
+                cached_paragraphs=paragraphs or None,
+            )
+        ],
         preview_text=preview,
     )
 
@@ -417,7 +431,7 @@ async def fetch_html_safe(
             current_url = urljoin(current_url, location)
             continue
         if resp.status_code >= 400:
-            raise RuntimeError(f"源站返回 HTTP {resp.status_code}")
+            raise _FetchHttpError(resp.status_code)
 
         ct = resp.headers.get("content-type", "")
         header_charset = None
@@ -509,13 +523,26 @@ def detect_novel_hint(html_text: str, page_url: str) -> dict | None:
     """Fast zero-network check during normal sniff to suggest novel packaging to user."""
     res = parse_novel_directory(html_text, page_url)
     has_full_toc = _find_full_toc_url(html_text, page_url) is not None
-    if res.mode == "book" or has_full_toc:
+    if res.mode == "book":
         return {
             "title": res.title,
             "chapter_count": len(res.chapters),
             "has_more_pages": has_full_toc,
             "url": page_url,
         }
+    if has_full_toc:
+        # Require at least one chapter-shaped link alongside the explicit TOC button
+        # so generic docs/Q&A pages never trigger a false serial-novel banner.
+        parser = _PageStructureParser()
+        parser.feed(html_text)
+        parser.close()
+        if any(CHAPTER_TITLE_RE.search(t) for _, t in parser.links):
+            return {
+                "title": res.title,
+                "chapter_count": len(res.chapters),
+                "has_more_pages": True,
+                "url": page_url,
+            }
     return None
 
 
@@ -524,6 +551,7 @@ async def inspect_novel_url(
     *,
     custom_cookie: str | None = None,
     allow_private: bool = False,
+    html_fallback: Callable[[str], Awaitable[tuple[str, str]]] | None = None,
 ) -> NovelInspectResult:
     headers = {
         "User-Agent": DEFAULT_UA,
@@ -535,9 +563,15 @@ async def inspect_novel_url(
 
     timeout = httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:
-        final_url, html_text = await fetch_html_safe(
-            client, url, headers=headers, allow_private=allow_private
-        )
+        try:
+            final_url, html_text = await fetch_html_safe(
+                client, url, headers=headers, allow_private=allow_private
+            )
+        except _FetchHttpError as exc:
+            if exc.status_code in {403, 406, 412, 429} and html_fallback is not None:
+                final_url, html_text = await html_fallback(url)
+            else:
+                raise
         initial = parse_novel_directory(html_text, final_url)
 
         # Follow explicit "全部章节目录" link on mobile book intro pages.
@@ -638,6 +672,12 @@ async def crawl_novel_chapters(
             nonlocal done_count
             async with sem:
                 if is_cancelled and is_cancelled():
+                    return
+                if ch.cached_paragraphs:
+                    results[pos] = (ch.title, list(ch.cached_paragraphs))
+                    done_count += 1
+                    if on_progress:
+                        on_progress(done_count, total, ch.title)
                     return
                 try:
                     cur_url, body_html = await fetch_html_safe(

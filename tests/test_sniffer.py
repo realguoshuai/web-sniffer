@@ -435,6 +435,30 @@ class _MockSiteHandler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
 
+        if self.path == "/zhihu-403":
+            # Bare httpx has no Sec-Fetch-Mode header -> simulate Zhihu HTTP 403; real Chromium sends Sec-Fetch-Mode.
+            if not self.headers.get("Sec-Fetch-Mode"):
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b"Forbidden")
+                return
+            html = (
+                "<!doctype html><html><head><title>DeepSeek 昇腾推理对比分析 - 知乎</title></head><body>"
+                "<h1>DeepSeek 昇腾推理对比分析</h1>"
+                '<a href="/question/123">查看全部 128 个回答</a>'
+                '<a href="/question/123/more">展开全部</a>'
+                '<article class="Post-RichText">'
+                "<p>这是一篇深度技术长文回答，详细对比了推理吞吐、显存带宽与算子优化细节。</p>"
+                "<p>即便源站对裸 HTTP 请求返回 403，通过浏览器渲染兜底也能完整提取正文并导出电子书。</p>"
+                "</article></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -906,6 +930,56 @@ def test_desktop_launcher_env_profile_and_early_exit_lifecycle(tmp_path: Path) -
     orphan = dl.DesktopSessionTracker(started_at=200.0)
     assert orphan.should_shutdown(now=224.0, app_proc_alive=False, startup_timeout_sec=25.0) is False
     assert orphan.should_shutdown(now=226.0, app_proc_alive=False, startup_timeout_sec=25.0) is True
+
+
+def test_zhihu_not_misclassified_as_novel_and_403_falls_back_to_browser(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    import time
+    from backend.novel_engine import detect_novel_hint
+
+    # 1. Q&A page with "查看全部 / 展开全部" links must NOT trigger the serial novel hint banner.
+    qa_html = (
+        "<html><head><title>某竞品可能是谁？ - 知乎</title></head><body>"
+        "<h1>某竞品可能是谁？</h1>"
+        '<a href="/question/123">查看全部 128 个回答</a>'
+        '<a href="/question/123/expand">展开全部</a>'
+        "<article><p>这是一篇普通问答正文内容，并非连载小说。</p></article>"
+        "</body></html>"
+    )
+    assert detect_novel_hint(qa_html, "https://www.zhihu.com/question/123/answer/456") is None
+
+    # 2. Sniffing /zhihu-403 yields no false novel_hint, while explicit /api/novel/inspect + export
+    #    falls back to Playwright on HTTP 403 and exports clean TXT using cached rendered paragraphs.
+    cfg = Settings(access_pin="pin123", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin123"}).status_code == 200
+
+        sres = client.post("/api/sniff", json={"url": f"{mock_site_url}zhihu-403"})
+        assert sres.status_code == 200
+        assert sres.json()["novel_hint"] is None
+
+        ires = client.post("/api/novel/inspect", json={"url": f"{mock_site_url}zhihu-403"})
+        assert ires.status_code == 200, ires.text
+        idata = ires.json()
+        assert idata["mode"] == "single"
+        assert "DeepSeek 昇腾推理对比分析" in idata["title"]
+
+        job = client.post(
+            "/api/novel/jobs",
+            json={"novel_id": idata["novel_id"], "start_index": 1, "end_index": 1, "format": "txt"},
+        ).json()
+        for _ in range(30):
+            dl = client.get(f"/api/jobs/{job['id']}/file?download=1")
+            if dl.status_code == 200:
+                break
+            time.sleep(0.1)
+        assert dl.status_code == 200
+        txt = dl.content.decode("utf-8")
+        assert "深度技术长文回答" in txt
+        assert "浏览器渲染兜底" in txt
+
 
 
 

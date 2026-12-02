@@ -1032,6 +1032,45 @@ class SnifferEngine:
         self._store.register(item, {"User-Agent": ua})
         return item
 
+    async def fetch_rendered_html(
+        self,
+        url: str,
+        *,
+        custom_cookie: str | None = None,
+    ) -> tuple[str, str]:
+        """Render a webpage via Playwright as a clean fallback when bare HTTP receives 403/429."""
+        validated_url = await validate_public_url(
+            url, allow_private=self._settings.allow_private_urls
+        )
+        clean_cookie = (custom_cookie or "").strip() or None
+        async with self._semaphore:
+            context, _ = await self._create_guarded_context(
+                validated_url, mobile_mode=False, custom_cookie=clean_cookie
+            )
+            try:
+                page = await context.new_page()
+                resp = None
+                try:
+                    resp = await page.goto(
+                        validated_url,
+                        wait_until="domcontentloaded",
+                        timeout=self._settings.sniff_timeout_ms,
+                    )
+                except Exception:
+                    pass
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=4000)
+                except Exception:
+                    pass
+                title = (await page.title() or "").strip()
+                if any(hint in title.lower() for hint in ANTIBOT_TITLE_HINTS):
+                    raise RuntimeError("目标网站启用了人机验证或登录拦截，无法直接抓取正文")
+                if resp is not None and resp.status >= 400:
+                    raise RuntimeError(f"源站返回 HTTP {resp.status}（可能需要登录 Cookie）")
+                return page.url or validated_url, await page.content()
+            finally:
+                await context.close()
+
     async def _sniff_isolated(
         self,
         url: str,

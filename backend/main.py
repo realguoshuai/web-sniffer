@@ -282,6 +282,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 payload.url,
                 custom_cookie=clean_cookie,
                 allow_private=cfg.allow_private_urls,
+                html_fallback=lambda target_url: sniffer.fetch_rendered_html(
+                    target_url, custom_cookie=clean_cookie
+                ),
             )
             novel_id = secrets.token_urlsafe(10)
             novel_sessions[novel_id] = (result, clean_cookie, time.time())
