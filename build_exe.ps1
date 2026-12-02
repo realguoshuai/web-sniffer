@@ -6,8 +6,8 @@ if (-not (Test-Path $Py)) {
     $Py = "python"
 }
 
-Write-Host "[1/5] Checking build dependencies (pyinstaller, imageio-ffmpeg, pillow)..." -ForegroundColor Cyan
-& $Py -m pip install -q pyinstaller imageio-ffmpeg pillow
+Write-Host "[1/5] Checking build dependencies (pyinstaller, pywebview, imageio-ffmpeg, pillow)..." -ForegroundColor Cyan
+& $Py -m pip install -q pyinstaller pywebview imageio-ffmpeg pillow
 
 Write-Host "[2/5] Preparing bundled ffmpeg.exe..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path ".\bin" | Out-Null
@@ -26,7 +26,6 @@ size = 256
 img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
 draw = ImageDraw.Draw(img)
 
-# Gradient rounded squircle background
 for y in range(size):
     t = y / (size - 1)
     r = int(59 * (1 - t) + 124 * t)
@@ -38,7 +37,6 @@ mask = Image.new('L', (size, size), 0)
 ImageDraw.Draw(mask).rounded_rectangle([(0, 0), (size - 1, size - 1)], radius=58, fill=255)
 img.putalpha(mask)
 
-# White crisp download glyph
 d = ImageDraw.Draw(img)
 w = 18
 d.line([(128, 60), (128, 150)], fill=(255, 255, 255, 255), width=w)
@@ -49,19 +47,22 @@ d.line([(72, 174), (72, 192), (184, 192), (184, 174)], fill=(255, 255, 255, 255)
 img.save('SaveFlow.ico', format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
 "@
 
-Write-Host "[4/5] Building portable Windows folder (dist\SaveFlow)..." -ForegroundColor Cyan
+Write-Host "[4/5] Building standalone GUI Windows app (dist\SaveFlow)..." -ForegroundColor Cyan
 Remove-Item -Recurse -Force .\build, .\dist\SaveFlow -ErrorAction SilentlyContinue
 
 & $Py -m PyInstaller `
     --noconfirm `
     --clean `
     --onedir `
-    --console `
+    --windowed `
     --name SaveFlow `
     --icon SaveFlow.ico `
     --add-data "frontend;frontend" `
     --add-data "bin\ffmpeg.exe;bin" `
     --collect-data playwright `
+    --collect-all webview `
+    --collect-all clr_loader `
+    --collect-all pythonnet `
     --collect-submodules yt_dlp `
     --exclude-module IPython `
     --exclude-module jedi `
@@ -84,20 +85,20 @@ Remove-Item -Recurse -Force .\build, .\dist\SaveFlow -ErrorAction SilentlyContin
     --hidden-import uvicorn.lifespan.on `
     desktop_launcher.py
 
-# Copy a user-friendly Chinese guide into the portable folder.
 @"
-SaveFlow 绿色便携版（Windows 免安装）
-=====================================
+SaveFlow 绿色便携桌面版（Windows 免安装 · 独立软件窗口）
+=========================================================
 
 使用方法：
 1. 将整个 SaveFlow 文件夹复制到任意 Windows 10 / Windows 11 电脑；
-2. 双击 SaveFlow.exe，程序会自动在本地启动并弹出独立桌面窗口；
-3. 无需安装 Python，无需安装 FFmpeg（已内置），自动调用系统自带 Edge / Chrome 内核；
-4. 用完直接关闭黑色控制台窗口即可彻底退出，不留后台进程、不写注册表。
+2. 双击 SaveFlow.exe，直接弹出独立桌面软件窗口（无黑框控制台、无需打开浏览器）；
+3. 无需安装 Python，无需安装 FFmpeg（已内置），自动复用系统自带 Edge / WebView2 内核；
+4. 点击软件窗口右上角关闭按钮即可彻底退出，不留后台进程、不写注册表。
 
 注意事项：
 - 本程序仅监听本机 127.0.0.1，不会向外网暴露端口；
-- 首次运行若 Windows Defender 弹出提示，点击“更多信息 → 仍要运行”即可。
+- 若通过网络/微信传到其他电脑，请先右键压缩包 → 属性 → 勾选“解除锁定”后再解压；
+- 若遇到任何异常，可查看同目录下的 saveflow.log 日志文件。
 "@ | Set-Content -Encoding UTF8 ".\dist\SaveFlow\使用说明.txt"
 
 Write-Host "[5/5] Creating portable zip archive (dist\SaveFlow-Windows-Portable.zip)..." -ForegroundColor Cyan

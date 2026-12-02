@@ -1,30 +1,51 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
 import urllib.request
-import webbrowser
 from pathlib import Path
 
 import uvicorn
 
 
-def _get_base_dirs() -> list[Path]:
-    dirs: list[Path] = []
+def _get_exe_dir() -> Path:
     if getattr(sys, "frozen", False):
-        dirs.append(Path(sys.executable).resolve().parent)
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            dirs.append(Path(meipass))
-    else:
-        dirs.append(Path(__file__).resolve().parent)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _get_base_dirs() -> list[Path]:
+    dirs: list[Path] = [_get_exe_dir()]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(Path(meipass))
     return dirs
+
+
+def _setup_windowed_logging() -> Path:
+    """Redirect stdout/stderr to saveflow.log when running under PyInstaller --windowed (no console)."""
+    log_path = _get_exe_dir() / "saveflow.log"
+    try:
+        log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_file
+        if sys.stderr is None:
+            sys.stderr = log_file
+    except OSError:
+        pass
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[logging.FileHandler(log_path, encoding="utf-8")],
+        force=True,
+    )
+    return log_path
 
 
 def _locate_ffmpeg() -> str:
@@ -50,48 +71,27 @@ def _find_free_port(preferred: int = 7860) -> int:
         return int(s.getsockname()[1])
 
 
-def _open_desktop_window(url: str) -> None:
-    """Open SaveFlow in a standalone Edge/Chrome App window (no address bar), fallback to default browser."""
-    browser_candidates = [
-        Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-        Path(os.environ.get("PROGRAMFILES", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-        Path(os.environ.get("PROGRAMFILES", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-    ]
-    for exe in browser_candidates:
-        if exe.is_file():
-            try:
-                subprocess.Popen(
-                    [str(exe), f"--app={url}", "--window-size=520,880"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                return
-            except OSError:
-                continue
-    webbrowser.open(url)
-
-
-def _wait_and_open(url: str, *, open_browser: bool) -> None:
+def _wait_until_healthy(url: str, timeout_sec: float = 15.0) -> bool:
     health_url = f"{url}/api/health"
-    for _ in range(80):
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(health_url, timeout=1.0) as resp:
                 if resp.status == 200:
-                    break
+                    return True
         except Exception:
-            time.sleep(0.2)
-    else:
-        return
-    if open_browser:
-        _open_desktop_window(url)
+            time.sleep(0.15)
+    return False
 
 
 def main() -> None:
+    _setup_windowed_logging()
+    logger = logging.getLogger("saveflow.desktop")
+
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-    no_browser = "--no-browser" in sys.argv
+    no_window = "--no-browser" in sys.argv or "--no-window" in sys.argv
     port = _find_free_port(int(os.environ.get("PORT", "7860")))
     ffmpeg_bin = _locate_ffmpeg()
 
@@ -104,32 +104,56 @@ def main() -> None:
     os.environ.setdefault("ALLOW_PRIVATE_URLS", "1")
     os.environ.setdefault("MAX_CONCURRENT_SNIFFS", "2")
 
-    # Import after env setup so Settings picks up desktop defaults.
     from backend.config import get_settings
     from backend.main import create_app
 
     url = f"http://127.0.0.1:{port}"
-    print("=" * 54)
-    print("  SaveFlow 桌面便携版已启动")
-    print(f"  本地访问地址: {url}")
-    print(f"  FFmpeg 路径:  {ffmpeg_bin}")
-    print("  提示: 仅本机 127.0.0.1 可访问；关闭此窗口即退出服务")
-    print("=" * 54)
-
-    threading.Thread(
-        target=_wait_and_open,
-        args=(url,),
-        kwargs={"open_browser": not no_browser},
-        daemon=True,
-    ).start()
+    logger.info("Starting SaveFlow Desktop on %s (ffmpeg=%s)", url, ffmpeg_bin)
 
     app = create_app(get_settings())
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_config=None,
+        access_log=False,
+    )
     server = uvicorn.Server(config)
-    try:
+
+    if no_window:
         server.run()
-    except KeyboardInterrupt:
-        pass
+        return
+
+    server_thread = threading.Thread(target=server.run, daemon=True)
+    server_thread.start()
+
+    if not _wait_until_healthy(url):
+        logger.error("Local backend failed to become ready within timeout.")
+        server.should_exit = True
+        return
+
+    import webview
+
+    webview.settings["ALLOW_DOWNLOADS"] = True
+    webview.create_window(
+        title="SaveFlow · 网页媒体与文件嗅探",
+        url=url,
+        width=540,
+        height=860,
+        min_size=(400, 620),
+        resizable=True,
+        text_select=True,
+    )
+
+    try:
+        webview.start(gui="edgechromium", private_mode=False)
+    except Exception:
+        logger.exception("WebView2 failed; retrying with default GUI backend.")
+        webview.start(private_mode=False)
+    finally:
+        logger.info("Desktop window closed; shutting down SaveFlow server.")
+        server.should_exit = True
+        server_thread.join(timeout=4.0)
 
 
 if __name__ == "__main__":

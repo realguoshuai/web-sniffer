@@ -10,4 +10,6 @@ dist/
 bin/
 *.spec
 *.ico
+*.log
+
 
