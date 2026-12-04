@@ -1398,6 +1398,158 @@ def test_hls_concurrent_remux_and_stream_mp4_e2e(tmp_path: Path) -> None:
         httpd.server_close()
 
 
+def test_hls_stream_mp4_discontinuity_and_aes128_not_truncated(tmp_path: Path) -> None:
+    import http.server
+    import secrets
+    import shutil
+    import socketserver
+    import subprocess
+    import threading
+
+    ffmpeg_bin = None
+    for cand in (
+        Path(r"D:\Apps\save-flow\app\_internal\bin\ffmpeg.exe"),
+        Path(shutil.which("ffmpeg") or ""),
+    ):
+        if cand.is_file():
+            ffmpeg_bin = str(cand)
+            break
+    if not ffmpeg_bin:
+        try:
+            import imageio_ffmpeg
+
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            pytest.skip("No executable ffmpeg available for E2E HLS test")
+
+    hls_root = tmp_path / "hls_adv"
+    hls_root.mkdir()
+
+    # 1) Plain 4s H.264+AAC HLS (higher visual complexity so full output is >60KB vs ~11KB bug truncation)
+    base_m3u8 = hls_root / "base.m3u8"
+    gen = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=4",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
+            "-c:a", "aac",
+            "-hls_time", "1", "-hls_list_size", "0",
+            "-hls_segment_filename", str(hls_root / "seg_%03d.ts"),
+            str(base_m3u8),
+        ],
+        capture_output=True,
+    )
+    assert gen.returncode == 0, gen.stderr.decode("utf-8", "ignore")[-300:]
+
+    ts_files = sorted(hls_root.glob("seg_*.ts"))
+    assert len(ts_files) >= 4
+    raw_ts_bytes = sum(p.stat().st_size for p in ts_files)
+    assert raw_ts_bytes > 80_000
+
+    # 1a) Build discontinuity + disguised .jpg segment playlist
+    disc_lines: list[str] = []
+    seg_idx = 0
+    for ln in base_m3u8.read_text(encoding="utf-8").splitlines():
+        if ln.endswith(".ts"):
+            if seg_idx == 2:
+                disc_lines.append("#EXT-X-DISCONTINUITY")
+                jpg_name = ln.replace(".ts", ".jpg")
+                (hls_root / jpg_name).write_bytes((hls_root / ln).read_bytes())
+                disc_lines.append(jpg_name)
+            else:
+                disc_lines.append(ln)
+            seg_idx += 1
+        else:
+            disc_lines.append(ln)
+    (hls_root / "disc.m3u8").write_text("\n".join(disc_lines) + "\n", encoding="utf-8")
+
+    # 2) Build a real AES-128 encrypted 4s HLS playlist
+    key_file = hls_root / "enc.key"
+    key_file.write_bytes(secrets.token_bytes(16))
+    key_info = tmp_path / "enc.keyinfo"
+    key_info.write_text(f"enc.key\n{key_file}\n", encoding="utf-8")
+    enc_m3u8 = hls_root / "enc.m3u8"
+    gen_enc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=4",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
+            "-c:a", "aac",
+            "-hls_time", "1", "-hls_list_size", "0",
+            "-hls_key_info_file", str(key_info),
+            "-hls_segment_filename", str(hls_root / "enc_%03d.ts"),
+            str(enc_m3u8),
+        ],
+        capture_output=True,
+    )
+    assert gen_enc.returncode == 0, gen_enc.stderr.decode("utf-8", "ignore")[-300:]
+    assert len(list(hls_root.glob("enc_*.ts"))) >= 4
+
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(hls_root), **kwargs)
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    class ReusableTCPServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+
+    httpd = ReusableTCPServer(("127.0.0.1", 0), QuietHandler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    try:
+        work_temp = tmp_path / "app_temp"
+        work_temp.mkdir()
+        cfg = Settings(
+            access_pin="pin-hls-adv",
+            temp_dir=work_temp,
+            allow_private_urls=True,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        app = create_app(cfg)
+
+        with TestClient(app) as client:
+            assert client.post("/api/auth/login", json={"pin": "pin-hls-adv"}).status_code == 200
+
+            for pl_name in ("disc.m3u8", "enc.m3u8"):
+                pl_url = f"http://127.0.0.1:{port}/{pl_name}"
+                sniff = client.post("/api/sniff", json={"url": pl_url})
+                assert sniff.status_code == 200, sniff.text
+                vid = sniff.json()["videos"][0]
+                assert vid["is_hls"] is True
+
+                resp = client.get(f"/api/media/{vid['id']}/stream-mp4")
+                assert resp.status_code == 200
+                body = resp.content
+                # Must not truncate at ~11KB (Malformed AAC / missing aac_adtstoasc bug)
+                assert len(body) > int(raw_ts_bytes * 0.5), (
+                    f"{pl_name} stream truncated: got {len(body)} bytes vs raw_ts {raw_ts_bytes}"
+                )
+                assert b"ftyp" in body[:64]
+                assert body.count(b"moof") >= 2
+
+                # Verify output MP4 is decodable by ffmpeg end-to-end without error.
+                out_mp4 = tmp_path / f"out_{pl_name}.mp4"
+                out_mp4.write_bytes(body)
+                chk = subprocess.run(
+                    [ffmpeg_bin, "-v", "error", "-i", str(out_mp4), "-f", "null", "-"],
+                    capture_output=True,
+                )
+                assert chk.returncode == 0, chk.stderr.decode("utf-8", "ignore")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+
 
 
 

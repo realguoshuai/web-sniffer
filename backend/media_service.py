@@ -379,6 +379,222 @@ def _format_ffmpeg_headers(headers: dict[str, str]) -> str:
     return "\r\n".join(lines) + ("\r\n" if lines else "")
 
 
+class _LocalHLSSlidingProxy:
+    """
+    Ephemeral loopback (127.0.0.1:0) HTTP/1.1 proxy serving a rewritten HLS playlist and
+    pre-fetched keys/init-maps/segments from a 16-way concurrent sliding window in memory.
+    Allows ffmpeg's native HLS demuxer to handle AES-128, #EXT-X-DISCONTINUITY, and fMP4
+    at 16x concurrent pull speed with zero temporary disk I/O.
+    """
+
+    def __init__(
+        self,
+        *,
+        parsed: ParsedHLSPlaylist,
+        headers: dict[str, str],
+        allow_private: bool,
+        concurrency: int = HLS_CONCURRENCY,
+        window: int = HLS_STREAM_WINDOW,
+    ) -> None:
+        self._parsed = parsed
+        self._headers = headers
+        self._allow_private = allow_private
+        self._concurrency = concurrency
+        self._window = window
+        self._token = secrets.token_urlsafe(12)
+        self._playlist_bytes = ("\n".join(parsed.lines) + "\n").encode("utf-8")
+        self._static_urls: dict[str, str] = {}
+        for abs_url, local_name in parsed.key_urls.items():
+            self._static_urls[local_name] = abs_url
+        for abs_url, local_name in parsed.map_urls.items():
+            self._static_urls[local_name] = abs_url
+        self._seg_index_by_name: dict[str, int] = {
+            seg.local_name: seg.index for seg in parsed.segments
+        }
+        self._sem = asyncio.Semaphore(concurrency)
+        self._client: httpx.AsyncClient | None = None
+        self._server: asyncio.AbstractServer | None = None
+        self._static_tasks: dict[str, asyncio.Task[bytes]] = {}
+        self._seg_tasks: dict[int, asyncio.Task[bytes]] = {}
+        self._high_water_scheduled = 0
+        self._closed = False
+        self.playlist_url = ""
+
+    async def start(self) -> None:
+        limits = httpx.Limits(
+            max_connections=self._concurrency + 4,
+            max_keepalive_connections=self._concurrency,
+        )
+        timeout = httpx.Timeout(connect=12.0, read=30.0, write=15.0, pool=15.0)
+        self._client = httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            verify=False,
+            limits=limits,
+        )
+        self._server = await asyncio.start_server(
+            self._handle_conn, host="127.0.0.1", port=0
+        )
+        sock = self._server.sockets[0]
+        port = sock.getsockname()[1]
+        self.playlist_url = f"http://127.0.0.1:{port}/{self._token}/index.m3u8"
+
+        # Warm up keys, init maps, and initial segment sliding window immediately.
+        for name in self._static_urls:
+            self._ensure_static_task(name)
+        self._advance_window(0)
+
+    async def _fetch_url(self, url: str) -> bytes:
+        assert self._client is not None
+        async with self._sem:
+            data, _ = await _fetch_bytes_with_retries(
+                self._client,
+                url,
+                self._headers,
+                allow_private=self._allow_private,
+            )
+            return data
+
+    def _ensure_static_task(self, name: str) -> asyncio.Task[bytes]:
+        task = self._static_tasks.get(name)
+        if task is None:
+            task = asyncio.create_task(self._fetch_url(self._static_urls[name]))
+            self._static_tasks[name] = task
+        return task
+
+    def _advance_window(self, current_idx: int) -> None:
+        if self._closed:
+            return
+        total = len(self._parsed.segments)
+        target_end = min(total, current_idx + self._window)
+        start = max(current_idx, self._high_water_scheduled)
+        for idx in range(start, target_end):
+            if idx not in self._seg_tasks:
+                seg = self._parsed.segments[idx]
+                self._seg_tasks[idx] = asyncio.create_task(self._fetch_url(seg.url))
+        if target_end > self._high_water_scheduled:
+            self._high_water_scheduled = target_end
+
+        # Keep a 1-segment trailing cushion (handles ffmpeg re-probing seg 0), drop older entries.
+        drop_before = current_idx - 1
+        for old_idx in [k for k in self._seg_tasks if k < drop_before]:
+            self._seg_tasks.pop(old_idx, None)
+
+    async def _resolve_payload(self, rel_name: str) -> tuple[bytes, str] | None:
+        if rel_name == "index.m3u8":
+            return self._playlist_bytes, "application/vnd.apple.mpegurl"
+        if rel_name in self._static_urls:
+            data = await self._ensure_static_task(rel_name)
+            ctype = "video/mp4" if rel_name.endswith(".mp4") else "application/octet-stream"
+            return data, ctype
+        idx = self._seg_index_by_name.get(rel_name)
+        if idx is None:
+            return None
+        self._advance_window(idx)
+        task = self._seg_tasks.get(idx)
+        if task is None:
+            seg = self._parsed.segments[idx]
+            task = asyncio.create_task(self._fetch_url(seg.url))
+            self._seg_tasks[idx] = task
+        data = await task
+        ctype = "video/iso.segment" if rel_name.endswith((".m4s", ".mp4")) else "video/mp2t"
+        return data, ctype
+
+    async def _handle_conn(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        prefix = f"/{self._token}/"
+        try:
+            while not self._closed:
+                req_line = await reader.readline()
+                if not req_line:
+                    break
+                parts = req_line.decode("latin-1", errors="ignore").strip().split()
+                if len(parts) < 2:
+                    break
+                method, raw_target = parts[0].upper(), parts[1]
+                conn_close = False
+                while True:
+                    hdr_line = await reader.readline()
+                    if not hdr_line or hdr_line in (b"\r\n", b"\n"):
+                        break
+                    low = hdr_line.decode("latin-1", errors="ignore").lower()
+                    if low.startswith("connection:") and "close" in low:
+                        conn_close = True
+
+                path = raw_target.split("?", 1)[0]
+                if method not in {"GET", "HEAD"} or not path.startswith(prefix):
+                    writer.write(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    break
+
+                rel_name = path[len(prefix):]
+                try:
+                    resolved = await self._resolve_payload(rel_name)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logger.warning("Loopback HLS proxy fetch failed for %s: %s", rel_name, exc)
+                    writer.write(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    break
+
+                if resolved is None:
+                    writer.write(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    break
+
+                body, ctype = resolved
+                conn_hdr = "close" if conn_close else "keep-alive"
+                header_bytes = (
+                    f"HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: {ctype}\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: {conn_hdr}\r\n\r\n"
+                ).encode("ascii")
+                writer.write(header_bytes)
+                if method == "GET":
+                    writer.write(body)
+                await writer.drain()
+                if conn_close:
+                    break
+        except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._server is not None:
+            self._server.close()
+            try:
+                await self._server.wait_closed()
+            except Exception:
+                pass
+            self._server = None
+        all_tasks = list(self._static_tasks.values()) + list(self._seg_tasks.values())
+        for t in all_tasks:
+            if not t.done():
+                t.cancel()
+        if all_tasks:
+            await asyncio.gather(*all_tasks, return_exceptions=True)
+        self._static_tasks.clear()
+        self._seg_tasks.clear()
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+
 class MediaService:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -617,6 +833,7 @@ class MediaService:
                             "-hide_banner",
                             "-loglevel", "error",
                             "-y",
+                            "-allowed_extensions", "ALL",
                             "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
                             "-http_persistent", "1",
                             "-multiple_requests", "1",
@@ -670,9 +887,10 @@ class MediaService:
     async def stream_hls_fmp4(self, stored: StoredMedia) -> StreamingResponse:
         """
         Stream an HLS video as fragmented MP4 (fMP4) directly to the client while remuxing.
-        Uses a 16-way concurrent sliding-window segment fetcher piped into ffmpeg stdin for plain
-        MPEG-TS streams (zero wait + 16x pull speed), and falls back to direct ffmpeg HTTP streaming
-        for encrypted/fMP4/multi-track playlists.
+        Uses a request-scoped loopback 127.0.0.1 HTTP proxy backed by a 16-way concurrent
+        sliding-window segment prefetcher so ffmpeg's native HLS demuxer handles plain .ts,
+        AES-128 encryption, #EXT-X-DISCONTINUITY, and #EXT-X-MAP fMP4 seamlessly with zero
+        temp disk usage and zero wait before streaming starts.
         """
         if not stored.item.is_hls:
             raise HTTPException(status_code=400, detail="当前资源不是 HLS 视频流")
@@ -702,131 +920,116 @@ class MediaService:
             logger.info("HLS stream-mp4 playlist pre-parse fallback to direct ffmpeg: %s", exc)
             parsed = None
 
-        use_pipe_prefetch = bool(parsed and parsed.is_plain_mpegts)
-
         async def fmp4_iter() -> AsyncIterator[bytes]:
             proc: asyncio.subprocess.Process | None = None
-            feeder_task: asyncio.Task[None] | None = None
+            stderr_task: asyncio.Task[bytes] | None = None
+            proxy: _LocalHLSSlidingProxy | None = None
             try:
-                if use_pipe_prefetch and parsed is not None:
-                    cmd = [
+                if parsed is not None:
+                    proxy = _LocalHLSSlidingProxy(
+                        parsed=parsed,
+                        headers=dict(stored.headers),
+                        allow_private=self._settings.allow_private_urls,
+                    )
+                    await proxy.start()
+                    base_input_args = [
                         self._settings.ffmpeg_bin,
                         "-hide_banner",
                         "-loglevel", "error",
-                        "-f", "mpegts",
-                        "-i", "pipe:0",
+                        "-allowed_extensions", "ALL",
+                        "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
+                        "-http_persistent", "1",
+                        "-multiple_requests", "1",
+                        "-i", proxy.playlist_url,
                         "-t", str(self._settings.max_hls_duration_seconds),
-                        "-c", "copy",
-                        "-bsf:a", "aac_adtstoasc",
-                        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                        "-f", "mp4",
-                        "pipe:1",
                     ]
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-
-                    async def feed_segments() -> None:
-                        assert proc is not None and proc.stdin is not None
-                        limits = httpx.Limits(
-                            max_connections=HLS_CONCURRENCY + 4,
-                            max_keepalive_connections=HLS_CONCURRENCY,
-                        )
-                        timeout = httpx.Timeout(connect=12.0, read=30.0, write=15.0, pool=15.0)
-                        sem = asyncio.Semaphore(HLS_CONCURRENCY)
-                        headers = dict(stored.headers)
-                        allow_private = self._settings.allow_private_urls
-
-                        async with httpx.AsyncClient(
-                            timeout=timeout,
-                            follow_redirects=False,
-                            verify=False,
-                            limits=limits,
-                        ) as client:
-                            async def fetch_one(seg: HLSSegmentEntry) -> bytes:
-                                async with sem:
-                                    data, _ = await _fetch_bytes_with_retries(
-                                        client,
-                                        seg.url,
-                                        headers,
-                                        allow_private=allow_private,
-                                    )
-                                    return data
-
-                            inflight: dict[int, asyncio.Task[bytes]] = {}
-                            next_schedule = 0
-                            total_segs = len(parsed.segments)
-                            try:
-                                for idx in range(total_segs):
-                                    while (
-                                        next_schedule < total_segs
-                                        and len(inflight) < HLS_STREAM_WINDOW
-                                    ):
-                                        seg = parsed.segments[next_schedule]
-                                        inflight[next_schedule] = asyncio.create_task(
-                                            fetch_one(seg)
-                                        )
-                                        next_schedule += 1
-
-                                    task = inflight.pop(idx)
-                                    payload = await task
-                                    proc.stdin.write(payload)
-                                    await proc.stdin.drain()
-                            except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
-                                pass
-                            except Exception as exc:
-                                logger.warning("HLS streaming feeder stopped early: %s", exc)
-                            finally:
-                                for pending in inflight.values():
-                                    if not pending.done():
-                                        pending.cancel()
-                                if inflight:
-                                    await asyncio.gather(*inflight.values(), return_exceptions=True)
-                                try:
-                                    proc.stdin.close()
-                                except Exception:
-                                    pass
-
-                    feeder_task = asyncio.create_task(feed_segments())
                 else:
                     header_arg = _format_ffmpeg_headers(stored.headers)
-                    cmd = [
+                    base_input_args = [
                         self._settings.ffmpeg_bin,
                         "-hide_banner",
                         "-loglevel", "error",
+                        "-allowed_extensions", "ALL",
                         "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
                         "-http_persistent", "1",
                         "-multiple_requests", "1",
                     ]
                     if header_arg:
-                        cmd.extend(["-headers", header_arg])
-                    cmd.extend([
+                        base_input_args.extend(["-headers", header_arg])
+                    base_input_args.extend([
                         "-i", stored.item.url,
                         "-t", str(self._settings.max_hls_duration_seconds),
-                        "-c", "copy",
+                    ])
+
+                # Try ADTS->ASC bitstream filter first (required for MPEG-TS AAC, safe pass-through
+                # for fMP4 AAC & video-only). If ffmpeg fails with 0 bytes (e.g. MP3/Opus audio),
+                # retry cleanly without the AAC bitstream filter before any bytes are sent to client.
+                mux_attempts = [
+                    ["-c", "copy", "-bsf:a", "aac_adtstoasc"],
+                    ["-c", "copy"],
+                ]
+                for attempt_idx, codec_args in enumerate(mux_attempts):
+                    cmd = [
+                        *base_input_args,
+                        *codec_args,
                         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                         "-f", "mp4",
                         "pipe:1",
-                    ])
+                    ]
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
 
-                assert proc.stdout is not None
-                while True:
-                    chunk = await proc.stdout.read(STREAM_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    yield chunk
+                    async def drain_stderr(p: asyncio.subprocess.Process) -> bytes:
+                        assert p.stderr is not None
+                        buf = bytearray()
+                        while True:
+                            data = await p.stderr.read(4096)
+                            if not data:
+                                break
+                            if len(buf) < 8192:
+                                buf.extend(data[: 8192 - len(buf)])
+                        return bytes(buf)
+
+                    stderr_task = asyncio.create_task(drain_stderr(proc))
+                    assert proc.stdout is not None
+                    first_chunk = await proc.stdout.read(STREAM_CHUNK_SIZE)
+                    if not first_chunk and attempt_idx + 1 < len(mux_attempts):
+                        rc = await proc.wait()
+                        err_bytes = await stderr_task
+                        stderr_task = None
+                        proc = None
+                        logger.info(
+                            "HLS stream-mp4 attempt %d produced 0 bytes (rc=%s), retrying without aac_adtstoasc: %s",
+                            attempt_idx + 1,
+                            rc,
+                            err_bytes.decode("utf-8", errors="ignore").strip()[-200:],
+                        )
+                        continue
+
+                    if first_chunk:
+                        yield first_chunk
+                        while True:
+                            chunk = await proc.stdout.read(STREAM_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            yield chunk
+
+                    rc = await proc.wait()
+                    err_bytes = await stderr_task if stderr_task else b""
+                    stderr_task = None
+                    if rc != 0:
+                        err_text = err_bytes.decode("utf-8", errors="ignore").strip()
+                        logger.warning(
+                            "HLS stream-mp4 ffmpeg exited rc=%s for %s: %s",
+                            rc,
+                            stored.item.id,
+                            err_text[-300:],
+                        )
+                    break
             finally:
-                if feeder_task and not feeder_task.done():
-                    feeder_task.cancel()
-                    await asyncio.gather(feeder_task, return_exceptions=True)
                 if proc is not None:
                     if proc.returncode is None:
                         try:
@@ -834,12 +1037,19 @@ class MediaService:
                         except ProcessLookupError:
                             pass
                     await proc.wait()
+                if stderr_task is not None:
+                    if not stderr_task.done():
+                        stderr_task.cancel()
+                    await asyncio.gather(stderr_task, return_exceptions=True)
+                if proxy is not None:
+                    await proxy.close()
 
         return StreamingResponse(
             fmp4_iter(),
             media_type="video/mp4",
             headers={
                 "Content-Disposition": build_content_disposition(filename, attachment=True),
+                "Accept-Ranges": "none",
                 "Cache-Control": "no-store",
                 "X-Accel-Buffering": "no",
             },
