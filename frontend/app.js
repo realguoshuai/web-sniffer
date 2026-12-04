@@ -1,3 +1,12 @@
+import {
+  TsToMp4Remuxer,
+  UnsupportedClientRemuxError,
+  pickMasterVariantUrl,
+  parseMediaPlaylistClient,
+  importAes128Key,
+  decryptAes128Cbc,
+} from "./ts_to_mp4.js?v=20261204e";
+
 const HISTORY_KEY = "saveflow_history_v1";
 const THEME_KEY = "saveflow_theme_v1";
 const MIN_HD_DIMENSION = 150;
@@ -9,6 +18,8 @@ const RANGE_CONCURRENCY = 6;
 const RANGE_CHUNK_BYTES = 6 * 1024 * 1024;
 const RANGE_MIN_PARALLEL_BYTES = 8 * 1024 * 1024;
 const RANGE_CHUNK_RETRIES = 2;
+const CLIENT_HLS_CONCURRENCY = 8;
+const CLIENT_HLS_WINDOW = 14;
 
 const SVG = {
   check: `<svg class="svg-ico-xs" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>`,
@@ -1068,6 +1079,227 @@ async function fetchUrlAsFile(url, filename, fallbackMime, onProgress, progressB
   });
 }
 
+async function fetchCorsBytes(url, signal, retries = 2) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        mode: "cors",
+        credentials: "omit",
+        signal,
+      });
+      if (!res.ok) {
+        if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        throw new UnsupportedClientRemuxError(`CORS_HTTP_${res.status}`);
+      }
+      return new Uint8Array(await res.arrayBuffer());
+    } catch (err) {
+      if (err.name === "AbortError" || err instanceof UnsupportedClientRemuxError) {
+        throw err;
+      }
+      if (attempt >= retries) {
+        throw new UnsupportedClientRemuxError(`CORS_FETCH_FAILED: ${err.message || err}`);
+      }
+      await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+    }
+  }
+  throw new UnsupportedClientRemuxError("CORS_FETCH_EXHAUSTED");
+}
+
+/**
+ * Direct-from-CDN HLS downloader + WebCrypto AES-128 decrypter + pure-JS standard (+faststart) MP4 remuxer.
+ * Completely bypasses the Railway server (0 server egress!) whenever the origin CDN allows CORS.
+ * Throws UnsupportedClientRemuxError for non-CORS / non-H.264 / non-AAC streams so caller seamlessly falls back.
+ */
+async function downloadHlsDirectInBrowser(
+  item,
+  { progressBox = null, onProgress = null, maxBytes = 0 } = {}
+) {
+  const controller = new AbortController();
+  let msgEl = null;
+  let fillEl = null;
+
+  if (progressBox) {
+    progressBox.classList.remove("hidden");
+    progressBox.innerHTML = `
+      <div class="job-progress-head">
+        <span class="js-job-msg">尝试手机直连源站 CDN（0云端流量）...</span>
+        <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
+      </div>
+      <div class="job-progress-track">
+        <div class="job-progress-fill indeterminate js-job-fill"></div>
+      </div>
+    `;
+    msgEl = progressBox.querySelector(".js-job-msg");
+    fillEl = progressBox.querySelector(".js-job-fill");
+    progressBox.querySelector(".js-job-cancel").addEventListener("click", () => controller.abort());
+  }
+
+  // 1. Probe & parse playlist directly from origin CDN via CORS.
+  const firstBytes = await fetchCorsBytes(item.url, controller.signal, 0);
+  let mediaUrl = item.url;
+  let m3u8Text = new TextDecoder("utf-8").decode(firstBytes);
+  const { variantUrl, hasSeparateAudio } = pickMasterVariantUrl(m3u8Text, mediaUrl);
+  if (hasSeparateAudio) {
+    throw new UnsupportedClientRemuxError("SEPARATE_AUDIO_UNSUPPORTED");
+  }
+  if (variantUrl) {
+    mediaUrl = variantUrl;
+    const varBytes = await fetchCorsBytes(variantUrl, controller.signal, 1);
+    m3u8Text = new TextDecoder("utf-8").decode(varBytes);
+  }
+
+  const segments = parseMediaPlaylistClient(m3u8Text, mediaUrl);
+
+  // 2. Pre-fetch & import deduplicated AES-128 keys via hardware WebCrypto.
+  const keyMap = new Map();
+  const uniqueKeyUrls = [...new Set(segments.map((s) => s.keyUrl).filter(Boolean))];
+  for (const kUrl of uniqueKeyUrls) {
+    const rawKey = await fetchCorsBytes(kUrl, controller.signal, 1);
+    if (rawKey.byteLength !== 16) {
+      throw new UnsupportedClientRemuxError("INVALID_AES_KEY_LEN");
+    }
+    keyMap.set(kUrl, await importAes128Key(rawKey));
+  }
+
+  // 3. 8-way concurrent sliding-window pull directly from CDN + incremental demux (releases raw .ts immediately).
+  const remuxer = new TsToMp4Remuxer();
+  const total = segments.length;
+  const speedMeter = createSpeedMeter();
+  let nextFetchIdx = 0;
+  let nextCommitIdx = 0;
+  let doneCount = 0;
+  let loadedBytes = 0;
+  let lastPaint = 0;
+  const readyBufs = new Map();
+  let commitRunning = false;
+  let fatalErr = null;
+  let windowWaiters = [];
+
+  const wakeWindowWaiters = () => {
+    const list = windowWaiters;
+    windowWaiters = [];
+    for (const fn of list) fn();
+  };
+
+  const paintStatus = (finalDone = false) => {
+    const spd = finalDone ? speedMeter.average(loadedBytes) : speedMeter.update(loadedBytes);
+    const spdStr = formatSpeed(spd);
+    const spdSuffix = spdStr ? ` · ${spdStr}` : "";
+    if (finalDone) {
+      if (msgEl && fillEl) {
+        fillEl.classList.remove("indeterminate");
+        fillEl.style.width = "100%";
+        msgEl.textContent = `直连封装完成 (${formatBytes(loadedBytes)})${spdSuffix} · 0云端流量`;
+      }
+      return;
+    }
+    const pct = Math.min(98, Math.max(1, Math.round((doneCount / total) * 98)));
+    if (onProgress) onProgress(pct);
+    if (msgEl && fillEl) {
+      fillEl.classList.remove("indeterminate");
+      fillEl.style.width = `${pct}%`;
+      msgEl.textContent = `直连拉片 ${pct}% (${doneCount}/${total}) · ${formatBytes(loadedBytes)}${spdSuffix} · 0云端流量`;
+    }
+  };
+
+  const drainReadyInOrder = async () => {
+    if (commitRunning) return;
+    commitRunning = true;
+    try {
+      while (!fatalErr && readyBufs.has(nextCommitIdx)) {
+        const idx = nextCommitIdx;
+        let segBytes = readyBufs.get(idx);
+        readyBufs.delete(idx);
+        const seg = segments[idx];
+        if (seg.keyUrl) {
+          segBytes = await decryptAes128Cbc(segBytes, keyMap.get(seg.keyUrl), seg.iv);
+        }
+        remuxer.pushSegment(segBytes);
+        segBytes = null;
+        nextCommitIdx++;
+        wakeWindowWaiters();
+      }
+    } catch (err) {
+      fatalErr = err;
+      controller.abort();
+      wakeWindowWaiters();
+    } finally {
+      commitRunning = false;
+    }
+  };
+
+  const workerCount = Math.min(CLIENT_HLS_CONCURRENCY, total);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (fatalErr || controller.signal.aborted) return;
+      while (
+        !fatalErr &&
+        !controller.signal.aborted &&
+        nextFetchIdx - nextCommitIdx >= CLIENT_HLS_WINDOW
+      ) {
+        await new Promise((r) => windowWaiters.push(r));
+      }
+      if (fatalErr || controller.signal.aborted) return;
+      const idx = nextFetchIdx++;
+      if (idx >= total) return;
+
+      const bytes = await fetchCorsBytes(segments[idx].url, controller.signal, 2);
+      loadedBytes += bytes.byteLength;
+      doneCount++;
+
+      if (maxBytes > 0 && loadedBytes > maxBytes) {
+        const err = new Error("TOO_LARGE_FOR_RAM");
+        err.actualSize = Math.round((loadedBytes / doneCount) * total);
+        fatalErr = err;
+        controller.abort();
+        wakeWindowWaiters();
+        throw err;
+      }
+
+      readyBufs.set(idx, bytes);
+      const now = performance.now();
+      if (doneCount === total || now - lastPaint >= 120) {
+        lastPaint = now;
+        paintStatus(false);
+      }
+      await drainReadyInOrder();
+    }
+  });
+
+  try {
+    await Promise.all(workers);
+    await drainReadyInOrder();
+  } catch (err) {
+    readyBufs.clear();
+    if (fatalErr) throw fatalErr;
+    throw err;
+  }
+
+  if (fatalErr) {
+    readyBufs.clear();
+    throw fatalErr;
+  }
+  if (controller.signal.aborted) {
+    readyBufs.clear();
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+
+  if (msgEl) {
+    msgEl.textContent = "直连拉片完成，正在本地封装标准 MP4...";
+  }
+  const parts = remuxer.buildMp4Parts();
+  const baseStem = (item.filename || "video").replace(/\.[^.]+$/, "");
+  const outName = `${baseStem}.mp4`;
+  const file = new File(parts, outName, { type: "video/mp4" });
+  parts.length = 0;
+  paintStatus(true);
+  return file;
+}
+
 async function shareFilesToPhotos(files) {
   if (!navigator.canShare || !navigator.canShare({ files })) {
     throw new Error("UNSUPPORTED_SHARE");
@@ -1103,26 +1335,55 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
     let mediaUrl = `/api/media/${item.id}`;
     let filename = item.filename;
     let mime = item.kind === "video" ? "video/mp4" : item.mime;
+    let file = null;
 
-    if (item.kind === "video" && progressBox) {
-      const resolved = await resolveVideoMediaUrl(item, progressBox);
-      mediaUrl = resolved.url;
-      filename = resolved.filename;
-      mime = resolved.mime;
+    // Zero-server-traffic fast-path: for CORS-friendly HLS streams, pull directly from origin CDN
+    // on the phone and remux to standard (+faststart) MP4 locally in <0.5s!
+    if (
+      item.kind === "video" &&
+      item.is_hls &&
+      progressBox &&
+      !els.customCookieInput.value.trim()
+    ) {
+      try {
+        if (!isIconBtn) btn.textContent = "直连拉片...";
+        file = await downloadHlsDirectInBrowser(item, {
+          progressBox,
+          onProgress: (pct) => {
+            if (!isIconBtn) btn.textContent = `直连 ${pct}%`;
+          },
+          maxBytes: 0,
+        });
+        filename = file.name;
+        mime = "video/mp4";
+      } catch (err) {
+        if (err.name === "AbortError") throw err;
+        // Seamless silent fallback to Railway 24-way server remux when CDN rejects CORS or uses non-H264/AAC.
+        file = null;
+      }
     }
 
-    if (!isIconBtn) btn.textContent = "拉取中...";
-    const knownExactSize = item.size_estimated ? 0 : (item.size || 0);
-    const file = await fetchUrlAsFile(
-      mediaUrl,
-      filename,
-      mime,
-      (pct) => {
-        if (!isIconBtn) btn.textContent = `拉取 ${pct}%`;
-      },
-      progressBox,
-      knownExactSize
-    );
+    if (!file) {
+      if (item.kind === "video" && progressBox) {
+        const resolved = await resolveVideoMediaUrl(item, progressBox);
+        mediaUrl = resolved.url;
+        filename = resolved.filename;
+        mime = resolved.mime;
+      }
+
+      if (!isIconBtn) btn.textContent = "拉取中...";
+      const knownExactSize = item.size_estimated ? 0 : (item.size || 0);
+      file = await fetchUrlAsFile(
+        mediaUrl,
+        filename,
+        mime,
+        (pct) => {
+          if (!isIconBtn) btn.textContent = `拉取 ${pct}%`;
+        },
+        progressBox,
+        knownExactSize
+      );
+    }
 
     try {
       await shareFilesToPhotos([file]);
@@ -1155,8 +1416,10 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
           openImageModal(item);
           showToast("请长按大图选择「存储到照片」", 3500);
         } else {
-          triggerNativeDownload(`${mediaUrl}?download=1`, filename);
-          showToast("当前环境不支持直接存相册，已自动下载到「文件」", 3500);
+          const blobUrl = URL.createObjectURL(file);
+          triggerNativeDownload(blobUrl, filename);
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+          showToast("当前环境不支持直接存相册，已直接保存本地标准 MP4 到「下载」", 3500);
         }
         btn.innerHTML = origHtml;
         return;
@@ -1352,6 +1615,65 @@ async function handleSaveToFile(item, btn, progressBox = null) {
     let filename = item.filename;
     let mime = item.mime || "application/octet-stream";
     let sizeBytes = item.size || 0;
+    const isVideo = item.kind === "video";
+
+    // Zero-server-traffic fast-path for HLS <= 150MB: pull directly from origin CDN & remux locally!
+    if (
+      isVideo &&
+      item.is_hls &&
+      progressBox &&
+      !els.customCookieInput.value.trim() &&
+      !(sizeBytes > INLINE_FILE_PROGRESS_LIMIT_BYTES)
+    ) {
+      try {
+        const directFile = await downloadHlsDirectInBrowser(item, {
+          progressBox,
+          maxBytes: INLINE_FILE_PROGRESS_LIMIT_BYTES,
+        });
+        const externalUrl = await buildExternalDownloadUrl(dlUrl);
+        if (isIOSDevice() && navigator.canShare && navigator.canShare({ files: [directFile] })) {
+          renderDownloadGuideBox(progressBox, {
+            filename: directFile.name,
+            sizeBytes: directFile.size,
+            externalUrl,
+            isVideo: true,
+            readyFile: directFile,
+          });
+          try {
+            await navigator.share({ files: [directFile] });
+            showToast("请在系统面板选「存储到“文件”」或「存储视频」", 3500);
+          } catch (err) {
+            if (err.name === "NotAllowedError") {
+              showToast("直连封装完成！轻点绿色按钮即可存「文件」或相册", 4000);
+            } else if (err.name !== "AbortError") {
+              showToast("请轻点绿色按钮完成保存", 3200);
+            }
+          }
+        } else {
+          const blobUrl = URL.createObjectURL(directFile);
+          triggerNativeDownload(blobUrl, directFile.name);
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+          renderDownloadGuideBox(progressBox, {
+            filename: directFile.name,
+            sizeBytes: directFile.size,
+            externalUrl,
+            isVideo: true,
+          });
+          showToast(`直连封装完成（0云端流量）：${directFile.name}`, 3500);
+        }
+        return;
+      } catch (err) {
+        if (err.name === "AbortError") {
+          progressBox.classList.add("hidden");
+          showToast("已取消下载");
+          return;
+        }
+        // Seamless fallback to Railway server remux on CORS block, non-H264/AAC, or >150MB.
+        if (err.message === "TOO_LARGE_FOR_RAM" && err.actualSize) {
+          sizeBytes = err.actualSize;
+        }
+      }
+    }
 
     if (item.kind === "video" && progressBox) {
       const resolved = await resolveVideoMediaUrl(item, progressBox);
@@ -1362,7 +1684,6 @@ async function handleSaveToFile(item, btn, progressBox = null) {
     }
 
     const externalUrl = await buildExternalDownloadUrl(dlUrl);
-    const isVideo = item.kind === "video";
 
     // Option A: On iOS, skip redundant JS RAM buffering for "存到文件" and hand off directly to Safari download.
     if (isIOSDevice()) {

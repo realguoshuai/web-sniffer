@@ -1600,6 +1600,98 @@ def test_static_html_dplayer_fastpath_skips_playwright(
         assert data["videos"][0]["size"] == len(FAKE_MP4)
 
 
+def test_client_js_ts_to_mp4_bframes_and_aes128_faststart(tmp_path: Path) -> None:
+    import json
+    import secrets
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js not available")
+
+    ffmpeg_bin = None
+    for cand in (
+        Path(r"D:\Apps\save-flow\app\_internal\bin\ffmpeg.exe"),
+        Path(shutil.which("ffmpeg") or ""),
+    ):
+        if cand.is_file():
+            ffmpeg_bin = str(cand)
+            break
+    if not ffmpeg_bin:
+        try:
+            import imageio_ffmpeg
+
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            pytest.skip("No executable ffmpeg available")
+
+    # Generate 4s B-frame H.264 (Main profile, bf=2) + AAC + AES-128 encrypted HLS
+    key_file = tmp_path / "k.key"
+    key_file.write_bytes(secrets.token_bytes(16))
+    key_info = tmp_path / "k.keyinfo"
+    key_info.write_text(f"k.key\n{key_file}\n", encoding="utf-8")
+    m3u8 = tmp_path / "index.m3u8"
+    gen = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc=size=480x270:rate=25:duration=4",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-c:v", "libx264", "-profile:v", "main", "-bf", "2", "-pix_fmt", "yuv420p",
+            "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
+            "-c:a", "aac", "-b:a", "128k",
+            "-hls_time", "1", "-hls_list_size", "0",
+            "-hls_key_info_file", str(key_info),
+            "-hls_segment_filename", str(tmp_path / "seg_%03d.ts"),
+            str(m3u8),
+        ],
+        capture_output=True,
+    )
+    assert gen.returncode == 0, gen.stderr.decode("utf-8", "ignore")[-300:]
+
+    out_mp4 = tmp_path / "client_remuxed.mp4"
+    repo_root = Path(__file__).resolve().parents[1]
+    js_mod = (repo_root / "frontend" / "ts_to_mp4.js").as_uri()
+    node_script = f"""
+import fs from 'node:fs';
+import path from 'node:path';
+import {{ TsToMp4Remuxer, parseMediaPlaylistClient, importAes128Key, decryptAes128Cbc }} from {json.dumps(js_mod)};
+
+const dir = {json.dumps(str(tmp_path))};
+const m3u8Text = fs.readFileSync(path.join(dir, 'index.m3u8'), 'utf8');
+const segs = parseMediaPlaylistClient(m3u8Text, 'https://cdn.example.test/v/index.m3u8');
+const rawKey = new Uint8Array(fs.readFileSync(path.join(dir, 'k.key')));
+const cryptoKey = await importAes128Key(rawKey);
+const remuxer = new TsToMp4Remuxer();
+for (const s of segs) {{
+  const fname = path.basename(new URL(s.url).pathname);
+  let buf = new Uint8Array(fs.readFileSync(path.join(dir, fname)));
+  if (s.keyUrl) buf = await decryptAes128Cbc(buf, cryptoKey, s.iv);
+  remuxer.pushSegment(buf);
+}}
+const parts = remuxer.buildMp4Parts();
+const out = Buffer.concat(parts.map(p => Buffer.from(p.buffer, p.byteOffset, p.byteLength)));
+fs.writeFileSync({json.dumps(str(out_mp4))}, out);
+if (remuxer.videoWidth !== 480 || remuxer.videoHeight !== 270) {{
+  throw new Error('Unexpected dims: ' + remuxer.videoWidth + 'x' + remuxer.videoHeight);
+}}
+"""
+    rn = subprocess.run([node_bin, "--input-type=module", "-e", node_script], capture_output=True, text=True)
+    assert rn.returncode == 0, rn.stderr
+
+    mp4_bytes = out_mp4.read_bytes()
+    assert len(mp4_bytes) > 50_000
+    assert b"ftyp" in mp4_bytes[:32]
+    assert b"moov" in mp4_bytes[:65536]
+    assert b"moof" not in mp4_bytes
+
+    chk = subprocess.run([ffmpeg_bin, "-i", str(out_mp4), "-f", "null", "-"], capture_output=True, text=True)
+    assert chk.returncode == 0, chk.stderr[-400:]
+    assert "Duration: 00:00:04." in chk.stderr or "Duration: 00:00:03.9" in chk.stderr, chk.stderr[-400:]
+
+
+
 
 
 
