@@ -1888,6 +1888,78 @@ def test_bg_queue_multi_tasks_abort_protection_reshare_and_redownload(tmp_path: 
         thread.join(timeout=5)
 
 
+def test_sniff_returns_more_than_10_videos_and_probes_all_direct_ok(tmp_path: Path) -> None:
+    total_videos = 15
+
+    class _MultiVideoHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/gallery":
+                tags = "".join(
+                    f'<video src="/clip/{i:02d}.mp4" controls></video>'
+                    for i in range(1, total_videos + 1)
+                )
+                body = (
+                    f"<!doctype html><html><head><title>多视频合集页</title></head>"
+                    f"<body>{tags}</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path.startswith("/clip/") and self.path.endswith(".mp4"):
+                range_hdr = self.headers.get("Range")
+                if range_hdr and range_hdr.startswith("bytes="):
+                    spec = range_hdr[len("bytes="):].split(",")[0].strip()
+                    start_s, end_s = spec.split("-", 1)
+                    start = int(start_s) if start_s else 0
+                    end = min(int(end_s) if end_s else len(FAKE_MP4) - 1, len(FAKE_MP4) - 1)
+                    part = FAKE_MP4[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(FAKE_MP4)}")
+                    self.send_header("Content-Length", str(len(part)))
+                    self.end_headers()
+                    self.wfile.write(part)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(FAKE_MP4)))
+                self.end_headers()
+                self.wfile.write(FAKE_MP4)
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MultiVideoHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = Settings(access_pin="", temp_dir=tmp_path, allow_private_urls=True)
+        app = create_app(cfg)
+        with TestClient(app) as client:
+            res = client.post("/api/sniff", json={"url": f"http://127.0.0.1:{port}/gallery"})
+            assert res.status_code == 200, res.text
+            data = res.json()
+            videos = data["videos"]
+            assert len(videos) == total_videos, f"Expected {total_videos} videos, got {len(videos)}"
+            assert all(v["direct_ok"] for v in videos), (
+                f"Expected all {total_videos} videos to be direct_ok, got "
+                f"{sum(1 for v in videos if v['direct_ok'])}/{len(videos)}"
+            )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+
 
 
 

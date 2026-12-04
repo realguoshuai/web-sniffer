@@ -127,7 +127,8 @@ ANTIBOT_TITLE_HINTS = (
     "access denied",
     "ddos-guard",
 )
-MAX_PROBES_PER_KIND = 10
+MAX_PROBES_PER_KIND = 100
+PROBE_CONCURRENCY = 16
 MAX_SCREENSHOT_HEIGHT = 16000
 
 CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)$")
@@ -1070,6 +1071,11 @@ class SnifferEngine:
             self._store.register(item, {})
             files.append(item)
 
+        warnings: list[str] = []
+        if len(video_urls) > MAX_PROBES_PER_KIND:
+            warnings.append(
+                f"页面检测到 {len(video_urls)} 个视频候选，已优先校验前 {MAX_PROBES_PER_KIND} 个"
+            )
         novel_hint = detect_novel_hint(html_text, page_url)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return SniffResult(
@@ -1080,7 +1086,7 @@ class SnifferEngine:
             audios=[],
             images=images,
             files=files,
-            warnings=[],
+            warnings=warnings,
             novel_hint=novel_hint,
         )
 
@@ -1974,9 +1980,33 @@ class SnifferEngine:
 
         probe_subset = to_probe[:MAX_PROBES_PER_KIND]
         timeout = httpx.Timeout(connect=2.0, read=2.5, write=2.0, pool=2.0)
+        limits = httpx.Limits(max_connections=24, max_keepalive_connections=16)
+        sem = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+        # Pre-validate unique candidate hosts once concurrently to avoid redundant DNS lookups.
+        host_samples: dict[str, str] = {}
+        for meta, _ in probe_subset:
+            pu = urlparse(meta["url"])
+            hk = f"{pu.scheme.lower()}://{pu.netloc.lower()}"
+            if hk not in host_samples:
+                host_samples[hk] = meta["url"]
         validated_hosts: set[str] = set()
+        blocked_hosts: set[str] = set()
+
+        async def _precheck_host(hk: str, sample_url: str) -> None:
+            try:
+                await validate_public_url(
+                    sample_url, allow_private=self._settings.allow_private_urls
+                )
+                validated_hosts.add(hk)
+            except SSRFBlockedError:
+                blocked_hosts.add(hk)
+
+        if host_samples:
+            await asyncio.gather(*(_precheck_host(hk, su) for hk, su in host_samples.items()))
+
         async with httpx.AsyncClient(
-            timeout=timeout, follow_redirects=False, verify=False
+            timeout=timeout, limits=limits, follow_redirects=False, verify=False
         ) as client:
             async def probe_one(
                 pair: tuple[dict[str, Any], dict[str, str]],
@@ -1991,6 +2021,8 @@ class SnifferEngine:
                     for _ in range(4):
                         parsed_u = urlparse(current_url)
                         hkey = f"{parsed_u.scheme.lower()}://{parsed_u.netloc.lower()}"
+                        if hkey in blocked_hosts:
+                            return None
                         if hkey not in validated_hosts:
                             await validate_public_url(
                                 current_url, allow_private=self._settings.allow_private_urls
@@ -2067,10 +2099,11 @@ class SnifferEngine:
             async def probe_bounded(
                 pair: tuple[dict[str, Any], dict[str, str]],
             ) -> tuple[dict[str, Any], dict[str, str]] | None:
-                try:
-                    return await asyncio.wait_for(probe_one(pair), timeout=3.5)
-                except (asyncio.TimeoutError, Exception):
-                    return None
+                async with sem:
+                    try:
+                        return await asyncio.wait_for(probe_one(pair), timeout=3.5)
+                    except (asyncio.TimeoutError, Exception):
+                        return None
 
             probed = await asyncio.gather(*(probe_bounded(p) for p in probe_subset))
 
@@ -2090,14 +2123,37 @@ class SnifferEngine:
             meta
             for meta, _ in items
             if meta.get("source") != "magnet" and not meta.get("is_hls")
-        ][:12]
+        ][:MAX_PROBES_PER_KIND]
         if not targets:
             return
 
         timeout = httpx.Timeout(connect=1.5, read=2.0, write=1.5, pool=1.5)
+        limits = httpx.Limits(max_connections=24, max_keepalive_connections=16)
+        sem = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+        host_samples: dict[str, str] = {}
+        for meta in targets:
+            pu = urlparse(meta["url"])
+            hk = f"{pu.scheme.lower()}://{pu.netloc.lower()}"
+            if hk not in host_samples:
+                host_samples[hk] = meta["url"]
         validated_hosts: set[str] = set()
+        blocked_hosts: set[str] = set()
+
+        async def _precheck_host(hk: str, sample_url: str) -> None:
+            try:
+                await validate_public_url(
+                    sample_url, allow_private=self._settings.allow_private_urls
+                )
+                validated_hosts.add(hk)
+            except SSRFBlockedError:
+                blocked_hosts.add(hk)
+
+        if host_samples:
+            await asyncio.gather(*(_precheck_host(hk, su) for hk, su in host_samples.items()))
+
         async with httpx.AsyncClient(
-            timeout=timeout, follow_redirects=False, verify=False
+            timeout=timeout, limits=limits, follow_redirects=False, verify=False
         ) as client:
             async def check_one(meta: dict[str, Any]) -> None:
                 current_url = meta["url"]
@@ -2105,6 +2161,8 @@ class SnifferEngine:
                     for _ in range(3):
                         parsed_u = urlparse(current_url)
                         hkey = f"{parsed_u.scheme.lower()}://{parsed_u.netloc.lower()}"
+                        if hkey in blocked_hosts:
+                            return
                         if hkey not in validated_hosts:
                             await validate_public_url(
                                 current_url, allow_private=self._settings.allow_private_urls
@@ -2142,10 +2200,11 @@ class SnifferEngine:
                     return
 
             async def check_bounded(meta: dict[str, Any]) -> None:
-                try:
-                    await asyncio.wait_for(check_one(meta), timeout=2.5)
-                except (asyncio.TimeoutError, Exception):
-                    return
+                async with sem:
+                    try:
+                        await asyncio.wait_for(check_one(meta), timeout=2.5)
+                    except (asyncio.TimeoutError, Exception):
+                        return
 
             await asyncio.gather(*(check_bounded(m) for m in targets))
 
