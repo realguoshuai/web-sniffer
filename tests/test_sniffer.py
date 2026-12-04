@@ -1217,6 +1217,187 @@ def test_range_requests_on_media_and_job_files(
         assert jchunk.content == full_bytes[4:16]
 
 
+def test_hls_playlist_parsing_and_directives() -> None:
+    from backend.media_service import _pick_master_variant_url, parse_hls_media_playlist
+
+    master = (
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n"
+        "low/index.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080\n"
+        "high/index.m3u8\n"
+    )
+    best, sep_audio = _pick_master_variant_url(master, "https://cdn.example.com/v/master.m3u8")
+    assert sep_audio is False
+    assert best == "https://cdn.example.com/v/high/index.m3u8"
+
+    master_sep = (
+        "#EXTM3U\n"
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a1",NAME="zh",URI="audio.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="a1"\n'
+        "video.m3u8\n"
+    )
+    best2, sep_audio2 = _pick_master_variant_url(master_sep, "https://cdn.example.com/v/master.m3u8")
+    assert sep_audio2 is True
+    assert best2 is None
+
+    encrypted_media = (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:3\n"
+        "#EXT-X-TARGETDURATION:6\n"
+        '#EXT-X-KEY:METHOD=AES-128,URI="../keys/k.key",IV=0x00000000000000000000000000000001\n'
+        '#EXT-X-MAP:URI="init.mp4"\n'
+        "#EXTINF:5.5,\n"
+        "seg1.m4s\n"
+        "#EXTINF:4.5,\n"
+        "seg2.m4s\n"
+    )
+    parsed = parse_hls_media_playlist(encrypted_media, "https://cdn.example.com/v/high/index.m3u8")
+    assert parsed is not None
+    assert parsed.has_key is True
+    assert parsed.has_map is True
+    assert parsed.is_plain_mpegts is False
+    assert parsed.key_urls == {"https://cdn.example.com/v/keys/k.key": "key_0.key"}
+    assert parsed.map_urls == {"https://cdn.example.com/v/high/init.mp4": "init_0.mp4"}
+    assert [s.url for s in parsed.segments] == [
+        "https://cdn.example.com/v/high/seg1.m4s",
+        "https://cdn.example.com/v/high/seg2.m4s",
+    ]
+    joined = "\n".join(parsed.lines)
+    assert 'URI="key_0.key"' in joined
+    assert 'URI="init_0.mp4"' in joined
+    assert "#EXT-X-ENDLIST" in joined
+
+    # Unsupported BYTERANGE / SAMPLE-AES should return None to trigger direct ffmpeg fallback.
+    byterange_pl = "#EXTM3U\n#EXT-X-BYTERANGE:1000@0\n#EXTINF:2.0,\nseg.ts\n"
+    assert parse_hls_media_playlist(byterange_pl, "https://cdn.example.com/a.m3u8") is None
+
+
+def test_hls_concurrent_remux_and_stream_mp4_e2e(tmp_path: Path) -> None:
+    import http.server
+    import shutil
+    import socketserver
+    import subprocess
+    import threading
+    import time
+
+    ffmpeg_bin = None
+    for cand in (
+        Path(r"D:\Apps\save-flow\app\_internal\bin\ffmpeg.exe"),
+        Path(shutil.which("ffmpeg") or ""),
+    ):
+        if cand.is_file():
+            ffmpeg_bin = str(cand)
+            break
+    if not ffmpeg_bin:
+        try:
+            import imageio_ffmpeg
+
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            pytest.skip("No executable ffmpeg available for E2E HLS test")
+
+    # 1. Generate a real 4-second HLS stream (master + variant + .ts segments).
+    hls_root = tmp_path / "hls_src"
+    hls_root.mkdir()
+    variant_m3u8 = hls_root / "variant.m3u8"
+    gen = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=4",
+            "-f", "lavfi", "-i", "sine=f=440:d=4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-hls_time", "1", "-hls_list_size", "0",
+            "-f", "hls", str(variant_m3u8),
+        ],
+        capture_output=True,
+    )
+    assert gen.returncode == 0, gen.stderr.decode("utf-8", "ignore")[-300:]
+    (hls_root / "master.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000\nvariant.m3u8\n",
+        encoding="utf-8",
+    )
+
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(hls_root), **kwargs)
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    class ReusableTCPServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+
+    httpd = ReusableTCPServer(("127.0.0.1", 0), QuietHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        work_temp = tmp_path / "app_temp"
+        work_temp.mkdir()
+        cfg = Settings(
+            access_pin="pin-hls-2026",
+            temp_dir=work_temp,
+            allow_private_urls=True,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        app = create_app(cfg)
+        master_url = f"http://127.0.0.1:{port}/master.m3u8"
+
+        with TestClient(app) as client:
+            assert client.post("/api/auth/login", json={"pin": "pin-hls-2026"}).status_code == 200
+            sniff = client.post("/api/sniff", json={"url": master_url})
+            assert sniff.status_code == 200
+            hls_video = sniff.json()["videos"][0]
+            assert hls_video["is_hls"] is True
+
+            # A) 16-way concurrent HLS pull + local lossless faststart MP4 remux job
+            job_resp = client.post(
+                "/api/jobs", json={"media_id": hls_video["id"], "kind": "hls_mp4"}
+            )
+            assert job_resp.status_code == 200
+            job_id = job_resp.json()["id"]
+
+            mp4_bytes = b""
+            for _ in range(60):
+                r = client.get(f"/api/jobs/{job_id}/file?download=1")
+                if r.status_code == 200:
+                    mp4_bytes = r.content
+                    break
+                time.sleep(0.15)
+            assert len(mp4_bytes) > 5000
+            assert b"ftyp" in mp4_bytes[:64]
+            # Temporary segment dir must be cleaned up automatically.
+            assert not (work_temp / f"hls_job_{job_id}").exists()
+
+            # B) Streaming fMP4 endpoint (⚡ 边封边下) with dl_token auth
+            tok = client.get(
+                f"/api/download-token?resource_id={hls_video['id']}"
+            ).json()["token"]
+
+        # Unauthenticated Safari client using only signed dl_token
+        with TestClient(app) as safari_client:
+            unauth = safari_client.get(f"/api/media/{hls_video['id']}/stream-mp4")
+            assert unauth.status_code == 401
+
+            stream_resp = safari_client.get(
+                f"/api/media/{hls_video['id']}/stream-mp4?dl_token={tok}"
+            )
+            assert stream_resp.status_code == 200
+            assert stream_resp.headers.get("content-type", "").startswith("video/mp4")
+            assert "attachment" in stream_resp.headers.get("content-disposition", "")
+            body = stream_resp.content
+            assert len(body) > 5000
+            assert b"ftyp" in body[:64]
+            assert b"moof" in body
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 
 
 

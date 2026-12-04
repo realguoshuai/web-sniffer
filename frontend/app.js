@@ -537,6 +537,10 @@ function renderVideos(videos) {
       tags.push(`<span class="badge badge-warn">超大文件 · 走 Safari 下载</span>`);
     }
 
+    const hlsStreamBtnHtml = video.is_hls
+      ? `<a class="btn btn-soft btn-sm js-hls-stream" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center" title="边拉片边封装直达浏览器下载，免等100%封装完成">⚡ 边封边下</a>`
+      : "";
+
     let videoActionsHtml = "";
     if (isHugeForIOS && !video.requires_job) {
       videoActionsHtml = `
@@ -548,6 +552,7 @@ function renderVideos(videos) {
       `;
     } else if (isHugeForIOS && video.requires_job) {
       videoActionsHtml = `
+        ${hlsStreamBtnHtml}
         <button class="btn btn-primary btn-sm js-file" type="button">合成后 Safari 下载</button>
         <button class="btn btn-soft btn-sm js-photos" type="button">强行存相册</button>
         <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
@@ -558,6 +563,7 @@ function renderVideos(videos) {
         <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
         <button class="btn btn-primary btn-sm js-photos" type="button">存到相册</button>
         <button class="btn btn-glass btn-sm js-file" type="button">${video.direct_ok && !video.requires_job ? "手机直下" : "存到文件"}</button>
+        ${hlsStreamBtnHtml}
         <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
       `;
     }
@@ -586,6 +592,7 @@ function renderVideos(videos) {
     const mp3Btn = card.querySelector(".js-mp3");
     const safariDirectLink = card.querySelector(".js-safari-direct");
     const safariCopyBtn = card.querySelector(".js-safari-copy");
+    const hlsStreamLink = card.querySelector(".js-hls-stream");
 
     previewBtn.addEventListener("click", () =>
       handleVideoPreview(video, previewWrap, previewBtn, progressBox)
@@ -609,6 +616,19 @@ function renderVideos(videos) {
         rawProxyUrl: `/api/media/${video.id}?download=1`,
         directOk: Boolean(video.direct_ok),
         directUrl: video.url,
+      });
+    }
+    if (hlsStreamLink) {
+      const rawStreamUrl = `/api/media/${video.id}/stream-mp4`;
+      hlsStreamLink.href = toSafariExternalHref(new URL(rawStreamUrl, location.origin).href);
+      if (!isIOSDevice()) {
+        hlsStreamLink.download = `${video.filename.replace(/\.[^.]+$/, "")}.mp4`;
+      }
+      buildExternalDownloadUrl(rawStreamUrl).then((signedUrl) => {
+        hlsStreamLink.href = toSafariExternalHref(new URL(signedUrl, location.origin).href);
+      });
+      hlsStreamLink.addEventListener("click", () => {
+        showToast("已启动边封边下（流式 MP4 直达浏览器下载，不等待完整封装）", 4000);
       });
     }
     mp3Btn.addEventListener("click", () =>
@@ -1353,17 +1373,28 @@ async function handleSaveToFile(item, btn, progressBox = null) {
     const externalUrl = await buildExternalDownloadUrl(dlUrl);
     const isVideo = item.kind === "video";
 
-    // Large files (>150MB): skip JS RAM buffering, hand off directly to native browser/Safari download.
+    // Option A: On iOS, skip redundant JS RAM buffering for "存到文件" and hand off directly to Safari download.
+    if (isIOSDevice()) {
+      if (progressBox) {
+        renderDownloadGuideBox(progressBox, { filename, sizeBytes, externalUrl, isVideo });
+      }
+      if (!isIOSStandalonePWA() || !progressBox) {
+        const targetHref = isIOSStandalonePWA() ? toSafariExternalHref(externalUrl) : externalUrl;
+        triggerNativeDownload(targetHref, filename);
+        showToast(`已拉起 Safari 原生下载 ${filename}（免内存拷贝，可在 ↓ 下载项查看）`, 4000);
+      } else {
+        showToast("已就绪！请点下方「在 Safari 打开并下载」直接存文件（不占网页内存）", 4000);
+      }
+      return;
+    }
+
+    // Large files (>150MB) on non-iOS: skip JS RAM buffering, hand off directly to native browser download.
     if (sizeBytes > INLINE_FILE_PROGRESS_LIMIT_BYTES) {
       if (progressBox) {
         renderDownloadGuideBox(progressBox, { filename, sizeBytes, externalUrl, isVideo });
       }
-      if (!isIOSDevice()) {
-        triggerNativeDownload(dlUrl, filename);
-        showToast(`已开始下载 ${filename}，请在浏览器下载项查看`, 3500);
-      } else {
-        showToast("文件超过 150MB，请点下方「在 Safari 下载」查看进度并保存", 4000);
-      }
+      triggerNativeDownload(dlUrl, filename);
+      showToast(`已开始下载 ${filename}，请在浏览器下载项查看`, 3500);
       return;
     }
 

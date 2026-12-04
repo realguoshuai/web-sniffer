@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator
 import yt_dlp
 
 from backend.config import Settings
-from backend.media_service import _format_ffmpeg_headers
+from backend.media_service import _format_ffmpeg_headers, download_hls_to_local_dir
 from backend.novel_engine import (
     ChapterLink,
     MAX_NOVEL_CHAPTERS,
@@ -408,15 +408,58 @@ class JobManager:
         )
         target_path = self._settings.temp_dir / f"{job.id}.mp4"
         tmp_path = self._settings.temp_dir / f"{job.id}.tmp.mp4"
+        seg_dir = self._settings.temp_dir / f"hls_job_{job.id}"
         header_arg = _format_ffmpeg_headers(stored.headers)
+
+        local_m3u8: Path | None = None
+        parsed_duration: float | None = stored.item.duration
+
+        def on_hls_progress(done: int, total: int, total_bytes: int, speed_bps: float) -> None:
+            pct = min(88, max(1, int((done / max(1, total)) * 88)))
+            speed_str = f" · {_format_mb(int(speed_bps))}/s" if speed_bps > 0 else ""
+            job.progress = pct
+            job.message = f"16线程拉片 {pct}% ({done}/{total}) · {_format_mb(total_bytes)}{speed_str}"
+            self._notify(job)
+
+        job.progress = 1
+        job.message = "正在解析 HLS 切片列表..."
+        self._notify(job)
+
+        try:
+            dl_res = await download_hls_to_local_dir(
+                stored.item.url,
+                dict(stored.headers),
+                seg_dir,
+                allow_private=self._settings.allow_private_urls,
+                max_duration_seconds=self._settings.max_hls_duration_seconds,
+                is_cancelled=lambda: job.cancelled,
+                on_progress=on_hls_progress,
+            )
+            if dl_res is not None:
+                local_m3u8, parsed_pl = dl_res
+                if parsed_pl.total_duration > 0:
+                    parsed_duration = parsed_pl.total_duration
+                job.progress = 90
+                job.message = "拉片完成，正在本地无损封装 MP4..."
+                self._notify(job)
+        except asyncio.CancelledError as exc:
+            shutil.rmtree(seg_dir, ignore_errors=True)
+            raise _JobCancelled() from exc
+        except Exception as exc:
+            if job.cancelled:
+                shutil.rmtree(seg_dir, ignore_errors=True)
+                raise _JobCancelled() from exc
+            logger.info("Concurrent HLS download fallback to direct ffmpeg: %s", exc)
+            shutil.rmtree(seg_dir, ignore_errors=True)
+            local_m3u8 = None
 
         attempts: list[tuple[str, list[str]]] = [
             (
-                "无损封装 MP4",
+                "本地无损封装 MP4" if local_m3u8 else "无损封装 MP4",
                 ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"],
             ),
             (
-                "直拷封装 MP4",
+                "本地直拷封装 MP4" if local_m3u8 else "直拷封装 MP4",
                 ["-c", "copy", "-movflags", "+faststart"],
             ),
             (
@@ -429,48 +472,67 @@ class JobManager:
         ]
 
         last_err = ""
-        for label, codec_args in attempts:
-            tmp_path.unlink(missing_ok=True)
-            job.message = f"正在{label}..."
-            self._notify(job)
-
-            cmd = [
-                self._settings.ffmpeg_bin,
-                "-hide_banner",
-                "-loglevel", "error",
-                "-nostats",
-                "-progress", "pipe:1",
-                "-y",
-                "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
-                "-http_persistent", "1",
-                "-multiple_requests", "1",
-            ]
-            if header_arg:
-                cmd.extend(["-headers", header_arg])
-            cmd.extend([
-                "-i", stored.item.url,
-                "-t", str(self._settings.max_hls_duration_seconds),
-                *codec_args,
-                str(tmp_path),
-            ])
-
-            rc, stderr = await self._run_ffmpeg_with_progress(
-                job, cmd, stored.item.duration, label
-            )
-            if rc == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
-                tmp_path.replace(target_path)
-                job.output_path = target_path
-                job.size = target_path.stat().st_size
-                stored.item.size = job.size
-                job.progress = 100
-                job.status = "done"
-                job.message = f"封装完成 ({_format_mb(job.size)})"
+        try:
+            for label, codec_args in attempts:
+                tmp_path.unlink(missing_ok=True)
+                job.message = f"正在{label}..."
                 self._notify(job)
-                return
-            last_err = stderr
 
-        tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(f"HLS 合并失败：{last_err[-180:] or '源流可能加密或已失效'}")
+                if local_m3u8 is not None:
+                    cmd = [
+                        self._settings.ffmpeg_bin,
+                        "-hide_banner",
+                        "-loglevel", "error",
+                        "-nostats",
+                        "-progress", "pipe:1",
+                        "-y",
+                        "-allowed_extensions", "ALL",
+                        "-protocol_whitelist", "file,crypto,data",
+                        "-i", str(local_m3u8),
+                        "-t", str(self._settings.max_hls_duration_seconds),
+                        *codec_args,
+                        str(tmp_path),
+                    ]
+                else:
+                    cmd = [
+                        self._settings.ffmpeg_bin,
+                        "-hide_banner",
+                        "-loglevel", "error",
+                        "-nostats",
+                        "-progress", "pipe:1",
+                        "-y",
+                        "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
+                        "-http_persistent", "1",
+                        "-multiple_requests", "1",
+                    ]
+                    if header_arg:
+                        cmd.extend(["-headers", header_arg])
+                    cmd.extend([
+                        "-i", stored.item.url,
+                        "-t", str(self._settings.max_hls_duration_seconds),
+                        *codec_args,
+                        str(tmp_path),
+                    ])
+
+                rc, stderr = await self._run_ffmpeg_with_progress(
+                    job, cmd, parsed_duration, label
+                )
+                if rc == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                    tmp_path.replace(target_path)
+                    job.output_path = target_path
+                    job.size = target_path.stat().st_size
+                    stored.item.size = job.size
+                    job.progress = 100
+                    job.status = "done"
+                    job.message = f"封装完成 ({_format_mb(job.size)})"
+                    self._notify(job)
+                    return
+                last_err = stderr
+
+            tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(f"HLS 合并失败：{last_err[-180:] or '源流可能加密或已失效'}")
+        finally:
+            shutil.rmtree(seg_dir, ignore_errors=True)
 
     async def _run_ffmpeg_mp3(self, job: JobState, stored: StoredMedia) -> None:
         await validate_public_url(
