@@ -1575,6 +1575,32 @@ def test_ytdlp_dedicated_extractor_fast_precheck() -> None:
     assert has_dedicated_extractor("") is False
 
 
+def test_static_html_dplayer_fastpath_skips_playwright(
+    tmp_path: Path, mock_site_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = Settings(access_pin="pin-static-2026", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+
+    # Assert Playwright _sniff_isolated is NEVER called for /script-only (static HTML with valid video, no iframe).
+    import backend.sniffer as sn
+
+    async def _fail_if_playwright_called(*args, **kwargs):
+        raise AssertionError("Playwright should be skipped when static HTML fast-path succeeds")
+
+    monkeypatch.setattr(sn.SnifferEngine, "_sniff_isolated", _fail_if_playwright_called)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin-static-2026"}).status_code == 200
+        res = client.post("/api/sniff", json={"url": f"{mock_site_url}script-only"})
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["page_title"] == "脚本链接过滤测试"
+        assert [v["url"] for v in data["videos"]] == [f"{mock_site_url}media/demo.mp4"]
+        assert data["videos"][0]["source"] == "static"
+        assert data["videos"][0]["size"] == len(FAKE_MP4)
+
+
+
 
 
 

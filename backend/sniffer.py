@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html as html_lib
 import logging
 import re
 import secrets
@@ -754,11 +755,12 @@ class SnifferEngine:
 
     async def _probe_direct_url(
         self, url: str, *, ua: str, custom_cookie: str | None, started: float
-    ) -> tuple[SniffResult | None, str]:
+    ) -> tuple[SniffResult | None, str, str | None]:
         """
         Fast-path when user directly pastes a downloadable file/media URL (PDF/ZIP/MP4/MP3/M3U8),
         while also expanding HTTP 301/302 short-links (e.g. b23.tv, v.douyin.com, t.co) safely
-        so yt-dlp receives the resolved platform URL.
+        and opportunistically returning up to 512 KB of static HTML so pages with inline/DPlayer
+        video URLs can skip launching Chromium entirely.
         """
         req_headers = {"User-Agent": ua, "Range": "bytes=0-1023"}
         if custom_cookie:
@@ -780,17 +782,28 @@ class SnifferEngine:
                         location = resp.headers.get("location")
                         await resp.aclose()
                         if not location:
-                            return None, current_url
+                            return None, current_url, None
                         current_url = urljoin(current_url, location)
                         continue
                     try:
                         if resp.status_code >= 400:
-                            return None, current_url
+                            return None, current_url, None
                         ct = resp.headers.get("content-type", "")
                         cd = resp.headers.get("content-disposition", "")
                         classified = _classify_response(current_url, ct, cd)
                         if not classified:
-                            return None, current_url
+                            html_text: str | None = None
+                            if resp.status_code == 200 and "text/html" in ct.lower():
+                                chunks: list[bytes] = []
+                                total_read = 0
+                                async for chunk in resp.aiter_bytes(32768):
+                                    chunks.append(chunk)
+                                    total_read += len(chunk)
+                                    if total_read >= 512 * 1024:
+                                        break
+                                raw_html = b"".join(chunks)
+                                html_text = raw_html.decode("utf-8", errors="ignore")
+                            return None, current_url, html_text
 
                         kind, is_hls = classified
                         lower_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -849,12 +862,227 @@ class SnifferEngine:
                                 files=[item] if kind == "file" else [],
                             ),
                             current_url,
+                            None,
                         )
                     finally:
                         await resp.aclose()
         except Exception:
-            return None, current_url
-        return None, current_url
+            return None, current_url, None
+        return None, current_url, None
+
+    async def _try_static_html_sniff(
+        self,
+        page_url: str,
+        html_text: str,
+        *,
+        ua: str,
+        custom_cookie: str | None,
+        started: float,
+    ) -> SniffResult | None:
+        """
+        Zero-browser fast-path for static CMS/DPlayer pages whose playable .m3u8/.mp4 URL
+        is already embedded in the initial HTML and has no <iframe> sub-documents.
+        Only returns early when at least 1 video candidate passes live HTTP verification.
+        """
+        if not html_text or len(html_text) < 120:
+            return None
+        if re.search(r"<iframe\b", html_text, re.I):
+            return None
+
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.I | re.S)
+        page_title = html_lib.unescape(re.sub(r"\s+", " ", title_m.group(1))).strip() if title_m else ""
+        if any(hint in page_title.lower() for hint in ANTIBOT_TITLE_HINTS):
+            return None
+
+        unescaped = html_lib.unescape(html_text).replace("\\/", "/")
+        default_headers: dict[str, str] = {"Referer": page_url, "User-Agent": ua}
+        if custom_cookie:
+            default_headers["Cookie"] = custom_cookie
+
+        video_urls: list[str] = []
+        seen_v: set[str] = set()
+
+        def _add_video(raw: str) -> None:
+            abs_u = urljoin(page_url, raw.strip())
+            if not abs_u.startswith(("http://", "https://")) or abs_u in seen_v:
+                return
+            host = (urlparse(abs_u).hostname or "").lower()
+            if host in PLACEHOLDER_HOSTS or host.endswith(".example.com"):
+                return
+            seen_v.add(abs_u)
+            video_urls.append(abs_u)
+
+        for m in INLINE_MEDIA_REGEX.finditer(unescaped):
+            _add_video(m.group("url"))
+        for m in re.finditer(r"<(?:video|source)\b[^>]*\bsrc=[\"']([^\"']+)[\"']", unescaped, re.I):
+            _add_video(m.group(1))
+
+        if not video_urls:
+            return None
+
+        raw_videos: list[tuple[dict[str, Any], dict[str, str]]] = []
+        for v_url in video_urls[:MAX_PROBES_PER_KIND]:
+            is_hls = ".m3u8" in urlparse(v_url).path.lower()
+            ext = _guess_extension(v_url, "", "video", is_hls)
+            raw_videos.append(
+                (
+                    {
+                        "kind": "video",
+                        "url": v_url,
+                        "mime": "application/vnd.apple.mpegurl" if is_hls else f"video/{ext}",
+                        "ext": ext,
+                        "is_hls": is_hls,
+                        "size": None,
+                        "width": None,
+                        "height": None,
+                        "duration": None,
+                        "bandwidth_bps": None,
+                        "poster": None,
+                        "source": "script",
+                        "preferred_name": None,
+                    },
+                    default_headers,
+                )
+            )
+
+        raw_videos = await self._verify_unconfirmed(raw_videos, kind="video")
+        if not raw_videos:
+            return None
+
+        # Propagate duration & estimate HLS byte size if BANDWIDTH + duration present.
+        hls_durations = [m["duration"] for m, _ in raw_videos if m.get("is_hls") and m.get("duration")]
+        if hls_durations:
+            fallback_dur = max(hls_durations)
+            for m, _ in raw_videos:
+                if m.get("is_hls") and not m.get("duration"):
+                    m["duration"] = fallback_dur
+        for m, _ in raw_videos:
+            if m.get("is_hls") and not m.get("size"):
+                bw = m.get("bandwidth_bps")
+                dur = m.get("duration")
+                if bw and dur:
+                    m["size"] = int((bw / 8.0) * dur)
+                    m["size_estimated"] = True
+
+        if not custom_cookie:
+            await self._probe_direct_ok(raw_videos, ua=ua)
+
+        # Extract static images & magnet links from the same HTML without launching Chromium.
+        img_urls: list[str] = []
+        seen_img: set[str] = set()
+        for m in re.finditer(
+            r"<img\b[^>]*\b(?:data-src|data-original|data-lazy-src|src)=[\"']([^\"']+)[\"']",
+            unescaped,
+            re.I,
+        ):
+            abs_i = urljoin(page_url, m.group(1).strip())
+            if not abs_i.startswith(("http://", "https://")) or abs_i in seen_img:
+                continue
+            p_low = urlparse(abs_i).path.lower()
+            if "favicon" in p_low or p_low.endswith((".svg", ".ico")):
+                continue
+            seen_img.add(abs_i)
+            img_urls.append(abs_i)
+            if len(img_urls) >= 120:
+                break
+
+        # Validate image hosts concurrently.
+        img_host_samples: dict[str, str] = {}
+        for iu in img_urls:
+            pu = urlparse(iu)
+            hk = f"{pu.scheme.lower()}://{pu.netloc.lower()}"
+            if hk not in img_host_samples:
+                img_host_samples[hk] = iu
+        img_host_ok: dict[str, bool] = {}
+
+        async def _chk_img_host(hk: str, sample: str) -> None:
+            try:
+                await validate_public_url(sample, allow_private=self._settings.allow_private_urls)
+                img_host_ok[hk] = True
+            except SSRFBlockedError:
+                img_host_ok[hk] = False
+
+        if img_host_samples:
+            await asyncio.gather(*(_chk_img_host(hk, su) for hk, su in img_host_samples.items()))
+
+        videos: list[MediaItem] = []
+        for idx, (meta, headers) in enumerate(raw_videos, 1):
+            item = MediaItem(
+                id=secrets.token_urlsafe(12),
+                kind="video",
+                url=meta["url"],
+                mime=meta["mime"],
+                ext=meta["ext"],
+                is_hls=meta["is_hls"],
+                size=meta["size"],
+                size_estimated=bool(meta.get("size_estimated", False)),
+                width=meta["width"],
+                height=meta["height"],
+                duration=meta["duration"],
+                poster=meta["poster"],
+                source="static",
+                filename=_build_filename(
+                    page_title, "video", meta["ext"], idx, preferred_name=meta.get("preferred_name")
+                ),
+                direct_ok=bool(meta.get("direct_ok", False)),
+            )
+            self._store.register(item, headers)
+            videos.append(item)
+
+        images: list[MediaItem] = []
+        for idx, iu in enumerate(img_urls, 1):
+            pu = urlparse(iu)
+            if not img_host_ok.get(f"{pu.scheme.lower()}://{pu.netloc.lower()}", False):
+                continue
+            ext = _guess_extension(iu, "", "image", False)
+            item = MediaItem(
+                id=secrets.token_urlsafe(12),
+                kind="image",
+                url=iu,
+                mime=f"image/{'jpeg' if ext == 'jpg' else ext}",
+                ext=ext,
+                source="static",
+                filename=_build_filename(page_title, "image", ext, idx),
+            )
+            self._store.register(item, default_headers)
+            images.append(item)
+
+        files: list[MediaItem] = []
+        seen_mag: set[str] = set()
+        for m in MAGNET_RE.finditer(html_text):
+            mag_url = m.group(0).replace("&amp;", "&")
+            if mag_url in seen_mag:
+                continue
+            seen_mag.add(mag_url)
+            dn_match = re.search(r"[?&]dn=([^&]+)", mag_url)
+            dn_name = unquote(dn_match.group(1)).replace("+", " ") if dn_match else "磁力链接"
+            item = MediaItem(
+                id=secrets.token_urlsafe(12),
+                kind="file",
+                url=mag_url,
+                mime="text/plain",
+                ext="magnet",
+                source="magnet",
+                filename=dn_name[:80],
+                label="磁力链接",
+                direct_ok=True,
+            )
+            self._store.register(item, {})
+            files.append(item)
+
+        novel_hint = detect_novel_hint(html_text, page_url)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return SniffResult(
+            page_url=page_url,
+            page_title=page_title or urlparse(page_url).netloc,
+            elapsed_ms=elapsed_ms,
+            videos=videos,
+            audios=[],
+            images=images,
+            files=files,
+            warnings=[],
+            novel_hint=novel_hint,
+        )
 
     async def sniff(
         self,
@@ -872,7 +1100,7 @@ class SnifferEngine:
         clean_cookie = (custom_cookie or "").strip() or None
 
         # 1. Direct downloadable file / media link fast-path + SSRF-safe short-link expansion.
-        direct, resolved_url = await self._probe_direct_url(
+        direct, resolved_url, static_html = await self._probe_direct_url(
             validated_url, ua=ua, custom_cookie=clean_cookie, started=started
         )
         if direct is not None:
@@ -884,6 +1112,18 @@ class SnifferEngine:
             return self._register_ytdlp_result(
                 ytdlp_res, ua=ua, custom_cookie=clean_cookie, started=started
             )
+
+        # 2.5. Static HTML zero-browser fast-path for CMS/DPlayer pages with verified inline videos.
+        if static_html:
+            static_res = await self._try_static_html_sniff(
+                resolved_url,
+                static_html,
+                ua=ua,
+                custom_cookie=clean_cookie,
+                started=started,
+            )
+            if static_res is not None:
+                return static_res
 
         # 3. Universal Playwright deep sniffer for niche / general websites.
         async with self._semaphore:
@@ -1140,7 +1380,7 @@ class SnifferEngine:
                 if response.status not in range(200, 300) and response.status != 206:
                     return
                 res_url = response.url
-                resp_headers = await response.all_headers()
+                resp_headers = response.headers
                 content_type = resp_headers.get("content-type", "")
                 content_disp = resp_headers.get("content-disposition", "")
                 classified = _classify_response(res_url, content_type, content_disp)
@@ -1164,7 +1404,7 @@ class SnifferEngine:
                     ):
                         return
 
-                req_headers = await response.request.all_headers()
+                req_headers = response.request.headers
                 fwd_headers = _filter_forward_headers(req_headers, url, ua, custom_cookie)
 
                 width: int | None = None

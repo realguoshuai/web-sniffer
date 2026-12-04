@@ -5,6 +5,10 @@ const PHOTO_SHARE_WARN_BYTES = 200 * 1024 * 1024;
 const INLINE_FILE_PROGRESS_LIMIT_BYTES = 150 * 1024 * 1024;
 const FILE_BANDWIDTH_WARN_BYTES = 200 * 1024 * 1024;
 const MAX_BATCH_SHARE_IMAGES = 20;
+const RANGE_CONCURRENCY = 6;
+const RANGE_CHUNK_BYTES = 6 * 1024 * 1024;
+const RANGE_MIN_PARALLEL_BYTES = 8 * 1024 * 1024;
+const RANGE_CHUNK_RETRIES = 2;
 
 const SVG = {
   check: `<svg class="svg-ico-xs" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>`,
@@ -756,6 +760,12 @@ function createSpeedMeter() {
   };
 }
 
+function parseTotalFromContentRange(headerVal) {
+  if (!headerVal) return 0;
+  const m = headerVal.match(/bytes\s+\d+-\d+\/(\d+)/i);
+  return m ? Number(m[1]) : 0;
+}
+
 async function readSingleStreamToFile(
   res,
   { filename, fallbackMime, maxBytes, onProgress, paintProgress, controller, speedMeter }
@@ -818,6 +828,7 @@ async function downloadFileWithConcurrency(
     progressBox = null,
     labelPrefix = "下载中",
     maxBytes = 0,
+    knownSize = 0,
   }
 ) {
   const controller = new AbortController();
@@ -841,8 +852,9 @@ async function downloadFileWithConcurrency(
   }
 
   const speedMeter = createSpeedMeter();
+  let lastPaint = 0;
 
-  const paintProgress = (loaded, total, bytesPerSec, done = false) => {
+  const paintProgress = (loaded, total, bytesPerSec, done = false, threads = 1) => {
     if (!msgEl || !fillEl) return;
     const speedText = formatSpeed(bytesPerSec);
     const speedSuffix = speedText ? ` · ${speedText}` : "";
@@ -852,37 +864,196 @@ async function downloadFileWithConcurrency(
       msgEl.textContent = `${labelPrefix}完成 (${formatBytes(loaded)})${speedSuffix}`;
       return;
     }
+    const modeTag = threads > 1 ? ` · ${threads}线程` : "";
     if (total > 0) {
       const pct = Math.min(99, Math.round((loaded / total) * 100));
       fillEl.classList.remove("indeterminate");
       fillEl.style.width = `${pct}%`;
-      msgEl.textContent = `${labelPrefix} ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}${speedSuffix}`;
+      msgEl.textContent = `${labelPrefix} ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}${speedSuffix}${modeTag}`;
     } else {
       msgEl.textContent = `${labelPrefix} · 已接收 ${formatBytes(loaded)}${speedSuffix}`;
     }
   };
 
-  // Single continuous fetch stream: avoids HTTP/2 single-TCP multi-stream contention and
-  // per-chunk TTFB stalls on high-RTT links, and avoids extra Uint8Array reassembly copies.
-  const res = await fetch(url, { credentials: "same-origin", signal: controller.signal });
-  if (res.status === 401) {
-    showAuthLock();
-    throw new Error("需要重新验证口令");
-  }
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `下载失败 (${res.status})`);
+  const checkResStatus = async (res) => {
+    if (res.status === 401) {
+      showAuthLock();
+      throw new Error("需要重新验证口令");
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `下载失败 (${res.status})`);
+    }
+  };
+
+  const runSingleStream = async (existingRes = null) => {
+    const res =
+      existingRes || (await fetch(url, { credentials: "same-origin", signal: controller.signal }));
+    if (!existingRes) await checkResStatus(res);
+    return readSingleStreamToFile(res, {
+      filename,
+      fallbackMime,
+      maxBytes,
+      onProgress,
+      paintProgress,
+      controller,
+      speedMeter,
+    });
+  };
+
+  if (knownSize > 0 && knownSize < RANGE_MIN_PARALLEL_BYTES) {
+    return runSingleStream();
   }
 
-  return readSingleStreamToFile(res, {
-    filename,
-    fallbackMime,
-    maxBytes,
-    onProgress,
-    paintProgress,
-    controller,
-    speedMeter,
+  const probeRes = await fetch(url, {
+    credentials: "same-origin",
+    headers: { Range: "bytes=0-0" },
+    signal: controller.signal,
   });
+  await checkResStatus(probeRes);
+
+  if (probeRes.status !== 206) {
+    return runSingleStream(probeRes);
+  }
+
+  const total = parseTotalFromContentRange(probeRes.headers.get("content-range"));
+  const contentType = probeRes.headers.get("content-type")?.split(";")[0].trim() || fallbackMime;
+  await probeRes.arrayBuffer().catch(() => {});
+
+  if (maxBytes > 0 && total > maxBytes) {
+    const err = new Error("TOO_LARGE_FOR_RAM");
+    err.actualSize = total;
+    throw err;
+  }
+
+  if (!total || total < RANGE_MIN_PARALLEL_BYTES) {
+    return runSingleStream();
+  }
+
+  // 6-way concurrent 6 MB Range chunks: beats single-stream throttling while cutting round-trips by 3x.
+  const chunkSpecs = [];
+  for (let start = 0; start < total; start += RANGE_CHUNK_BYTES) {
+    const end = Math.min(total - 1, start + RANGE_CHUNK_BYTES - 1);
+    chunkSpecs.push({ start, end });
+  }
+
+  const parts = new Array(chunkSpecs.length);
+  const workerCount = Math.min(RANGE_CONCURRENCY, chunkSpecs.length);
+  const parallelCtrl = new AbortController();
+  const onParentAbort = () => parallelCtrl.abort();
+  controller.signal.addEventListener("abort", onParentAbort, { once: true });
+
+  let nextIdx = 0;
+  let loaded = 0;
+  let fallbackSingle = false;
+
+  const paintParallel = () => {
+    const now = performance.now();
+    if (now - lastPaint < 120) return;
+    lastPaint = now;
+    const spd = speedMeter.update(loaded);
+    const pct = Math.min(99, Math.round((loaded / total) * 100));
+    if (onProgress) onProgress(pct);
+    paintProgress(loaded, total, spd, false, workerCount);
+  };
+
+  const fetchOneChunk = async (idx) => {
+    const { start, end } = chunkSpecs[idx];
+    const expectedLen = end - start + 1;
+    for (let attempt = 0; attempt <= RANGE_CHUNK_RETRIES; attempt++) {
+      let chunkLoaded = 0;
+      try {
+        const res = await fetch(url, {
+          credentials: "same-origin",
+          headers: { Range: `bytes=${start}-${end}` },
+          signal: parallelCtrl.signal,
+        });
+        if (res.status === 401) {
+          showAuthLock();
+          throw new Error("需要重新验证口令");
+        }
+        if (res.status === 200) {
+          fallbackSingle = true;
+          parallelCtrl.abort();
+          return;
+        }
+        if (res.status !== 206) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `分片下载失败 (${res.status})`);
+        }
+        if (!res.body) {
+          const buf = new Uint8Array(await res.arrayBuffer());
+          chunkLoaded = buf.byteLength;
+          loaded += chunkLoaded;
+          parts[idx] = buf;
+          paintParallel();
+          return;
+        }
+        const reader = res.body.getReader();
+        const subChunks = [];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          subChunks.push(value);
+          chunkLoaded += value.byteLength;
+          loaded += value.byteLength;
+          paintParallel();
+        }
+        if (chunkLoaded !== expectedLen) {
+          throw new Error(`分片长度不匹配 (${chunkLoaded}/${expectedLen})`);
+        }
+        if (subChunks.length === 1) {
+          parts[idx] = subChunks[0];
+        } else {
+          const merged = new Uint8Array(chunkLoaded);
+          let offset = 0;
+          for (const sc of subChunks) {
+            merged.set(sc, offset);
+            offset += sc.byteLength;
+          }
+          parts[idx] = merged;
+        }
+        return;
+      } catch (err) {
+        loaded = Math.max(0, loaded - chunkLoaded);
+        if (controller.signal.aborted || parallelCtrl.signal.aborted || attempt >= RANGE_CHUNK_RETRIES) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+      }
+    }
+  };
+
+  try {
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (parallelCtrl.signal.aborted) return;
+        const idx = nextIdx++;
+        if (idx >= chunkSpecs.length) return;
+        await fetchOneChunk(idx);
+      }
+    });
+    await Promise.all(workers);
+  } catch (err) {
+    parallelCtrl.abort();
+    if (fallbackSingle && !controller.signal.aborted) {
+      parts.length = 0;
+      return runSingleStream();
+    }
+    throw err;
+  } finally {
+    controller.signal.removeEventListener("abort", onParentAbort);
+  }
+
+  if (fallbackSingle) {
+    parts.length = 0;
+    return runSingleStream();
+  }
+
+  paintProgress(loaded, total, speedMeter.average(loaded), true, workerCount);
+  const file = new File(parts, filename, { type: contentType });
+  parts.length = 0;
+  return file;
 }
 
 async function fetchUrlAsFile(url, filename, fallbackMime, onProgress, progressBox = null, knownSize = 0) {
