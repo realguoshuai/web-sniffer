@@ -21,6 +21,8 @@ const RANGE_CHUNK_RETRIES = 2;
 const CLIENT_HLS_CONCURRENCY = 12;
 const CLIENT_HLS_WINDOW = 24;
 const CLIENT_SEG_STALL_TIMEOUT_MS = 10_000;
+const MAX_SSE_RETRIES = 3;
+const DEFAULT_DOC_TITLE = document.title;
 
 const SVG = {
   check: `<svg class="svg-ico-xs" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>`,
@@ -42,6 +44,7 @@ const state = {
   bgQueue: [],
   bgActiveTaskId: null,
   bgCollapsed: false,
+  wakeLockSentinel: null,
   novelSession: null,
 };
 
@@ -67,6 +70,7 @@ const els = {
   customCookieInput: document.getElementById("custom-cookie-input"),
   bgTasksPanel: document.getElementById("bg-tasks-panel"),
   bgTasksSummary: document.getElementById("bg-tasks-summary"),
+  bgWakelockBadge: document.getElementById("bg-wakelock-badge"),
   bgTasksList: document.getElementById("bg-tasks-list"),
   bgTasksClearBtn: document.getElementById("bg-tasks-clear-btn"),
   bgTasksToggleBtn: document.getElementById("bg-tasks-toggle-btn"),
@@ -242,6 +246,12 @@ function saveHistory(url, title) {
   renderHistory();
 }
 
+function deleteHistoryItem(url) {
+  const list = loadHistory().filter((item) => item.url !== url);
+  localStorage.setItem(HISTORY_KEY, JSON.stringify(list));
+  renderHistory();
+}
+
 function renderHistory() {
   const list = loadHistory();
   if (!list.length) {
@@ -258,10 +268,17 @@ function renderHistory() {
         <div class="history-item-title"></div>
         <div class="history-item-url"></div>
       </div>
-      <span class="badge badge-accent">复嗅</span>
+      <div class="history-item-actions">
+        <span class="badge badge-accent">复嗅</span>
+        <button class="history-del-btn" type="button" title="删除此条记录" aria-label="删除此条记录">×</button>
+      </div>
     `;
     li.querySelector(".history-item-title").textContent = item.title;
     li.querySelector(".history-item-url").textContent = item.url;
+    li.querySelector(".history-del-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      deleteHistoryItem(item.url);
+    });
     li.addEventListener("click", () => {
       els.urlInput.value = item.url;
       syncClearButton();
@@ -472,11 +489,21 @@ function runMediaJob(item, kind, progressHost) {
     const fillEl = progressHost.querySelector(".js-job-fill");
     const cancelBtn = progressHost.querySelector(".js-job-cancel");
 
-    const es = new EventSource(`/api/jobs/${job.id}/events`, { withCredentials: true });
+    let es = null;
     let settled = false;
+    let sseErrors = 0;
+    let reconnectTimer = null;
+    let lastSnap = null;
 
     const cleanup = (hideDelay = 0) => {
-      es.close();
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (es) {
+        es.close();
+        es = null;
+      }
       if (progressHost.dataset.persist === "1") return;
       if (hideDelay > 0) {
         setTimeout(() => progressHost.classList.add("hidden"), hideDelay);
@@ -487,47 +514,124 @@ function runMediaJob(item, kind, progressHost) {
 
     cancelBtn.addEventListener("click", async () => {
       cancelBtn.disabled = true;
-      await fetch(`/api/jobs/${job.id}`, { method: "DELETE", credentials: "same-origin" });
-    });
-
-    es.onmessage = (event) => {
-      let snap;
-      try {
-        snap = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      msgEl.textContent = snap.message || "处理中...";
-      if (typeof snap.progress === "number") {
-        fillEl.classList.remove("indeterminate");
-        fillEl.style.width = `${snap.progress}%`;
-      } else {
-        fillEl.classList.add("indeterminate");
-      }
-
-      if (snap.status === "done" && !settled) {
-        settled = true;
-        state.completedJobs.set(cacheKey, snap);
-        cleanup(900);
-        resolve(snap);
-      } else if (snap.status === "cancelled" && !settled) {
-        settled = true;
-        cleanup(0);
-        reject(new Error("已取消任务"));
-      } else if (snap.status === "error" && !settled) {
-        settled = true;
-        cleanup(0);
-        reject(new Error(snap.error || "媒体处理失败"));
-      }
-    };
-
-    es.onerror = () => {
+      fetch(`/api/jobs/${job.id}`, { method: "DELETE", credentials: "same-origin" }).catch(() => {});
       if (!settled) {
         settled = true;
         cleanup(0);
-        reject(new Error("进度连接中断，请重试"));
+        reject(new Error("已取消任务"));
       }
+    });
+
+    const probeJobCompleted = async () => {
+      try {
+        const res = await fetch(`/api/jobs/${job.id}/file`, {
+          credentials: "same-origin",
+          headers: { Range: "bytes=0-0" },
+        });
+        if (res.status === 200 || res.status === 206) {
+          const totalSize =
+            parseTotalFromContentRange(res.headers.get("content-range")) ||
+            Number(res.headers.get("content-length") || 0) ||
+            lastSnap?.size ||
+            0;
+          await res.arrayBuffer().catch(() => {});
+          return {
+            ...(lastSnap || {}),
+            id: job.id,
+            status: "done",
+            progress: 100,
+            message: "处理完成",
+            download_url: `/api/jobs/${job.id}/file`,
+            filename: lastSnap?.filename || job.filename || item.filename,
+            mime: lastSnap?.mime || job.mime || (kind === "extract_mp3" ? "audio/mpeg" : "video/mp4"),
+            size: totalSize,
+          };
+        }
+      } catch {
+        // Probe failed; fall through to error.
+      }
+      return null;
     };
+
+    const connectSse = () => {
+      if (settled) return;
+      if (es) {
+        es.close();
+        es = null;
+      }
+      const stream = new EventSource(`/api/jobs/${job.id}/events`, { withCredentials: true });
+      es = stream;
+
+      stream.onmessage = (event) => {
+        if (settled || es !== stream) return;
+        let snap;
+        try {
+          snap = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        sseErrors = 0;
+        lastSnap = snap;
+        msgEl.textContent = snap.message || "处理中...";
+        if (typeof snap.progress === "number") {
+          fillEl.classList.remove("indeterminate");
+          fillEl.style.width = `${snap.progress}%`;
+        } else {
+          fillEl.classList.add("indeterminate");
+        }
+
+        if (snap.status === "done" && !settled) {
+          settled = true;
+          state.completedJobs.set(cacheKey, snap);
+          cleanup(900);
+          resolve(snap);
+        } else if (snap.status === "cancelled" && !settled) {
+          settled = true;
+          cleanup(0);
+          reject(new Error("已取消任务"));
+        } else if (snap.status === "error" && !settled) {
+          settled = true;
+          cleanup(0);
+          reject(new Error(snap.error || "媒体处理失败"));
+        }
+      };
+
+      stream.onerror = async () => {
+        if (settled || es !== stream) return;
+        stream.close();
+        es = null;
+        sseErrors += 1;
+
+        if (sseErrors <= MAX_SSE_RETRIES) {
+          msgEl.textContent = `进度连接波动，正在重连 (${sseErrors}/${MAX_SSE_RETRIES})...`;
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connectSse();
+          }, 1000 * sseErrors);
+          return;
+        }
+
+        msgEl.textContent = "正在确认云端任务状态...";
+        const recovered = await probeJobCompleted();
+        if (settled) return;
+        if (recovered) {
+          settled = true;
+          state.completedJobs.set(cacheKey, recovered);
+          fillEl.classList.remove("indeterminate");
+          fillEl.style.width = "100%";
+          msgEl.textContent = "云端已完成，准备拉取...";
+          cleanup(900);
+          resolve(recovered);
+          return;
+        }
+
+        settled = true;
+        cleanup(0);
+        reject(new Error("进度连接中断，请点击下方「重试」"));
+      };
+    };
+
+    connectSse();
   });
 }
 
@@ -535,6 +639,14 @@ function getJobKindForVideo(video) {
   if (video.source === "ytdlp" && video.requires_job) return "ytdlp_mp4";
   if (video.is_hls) return "hls_mp4";
   return null;
+}
+
+function extractDisplayHost(rawUrl) {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
 }
 
 function renderVideos(videos) {
@@ -571,6 +683,7 @@ function renderVideos(videos) {
     if (video.direct_ok && !video.requires_job) {
       tags.push(`<span class="badge badge-direct">可直连 · 0流量</span>`);
     }
+    const cdnHost = extractDisplayHost(video.url);
     const isHugeForIOS = isIOSDevice() && Boolean(video.size && video.size > INLINE_FILE_PROGRESS_LIMIT_BYTES);
     if (isHugeForIOS) {
       tags.push(`<span class="badge badge-warn">超大文件 · 走 Safari 下载</span>`);
@@ -616,6 +729,13 @@ function renderVideos(videos) {
     `;
     card.querySelector(".media-name").textContent = video.filename;
     card.querySelector(".media-source-url").textContent = video.url;
+    if (cdnHost) {
+      const hostTag = document.createElement("span");
+      hostTag.className = "badge badge-host";
+      hostTag.title = `来源 CDN：${cdnHost}`;
+      hostTag.textContent = cdnHost;
+      card.querySelector(".media-tags").appendChild(hostTag);
+    }
 
     const progressBox = card.querySelector(".job-progress-box");
     const previewWrap = card.querySelector(".video-player-wrap");
@@ -729,24 +849,84 @@ function flashBtnQueued(btn, origHtml) {
   }, 1400);
 }
 
+function hasActiveBgWork() {
+  for (const t of state.bgTasks.values()) {
+    if (t.status === "running" || t.status === "queued") return true;
+  }
+  return false;
+}
+
+async function acquireWakeLock() {
+  if (!navigator.wakeLock || state.wakeLockSentinel || document.visibilityState !== "visible") {
+    return;
+  }
+  try {
+    const sentinel = await navigator.wakeLock.request("screen");
+    if (!hasActiveBgWork()) {
+      await sentinel.release().catch(() => {});
+      return;
+    }
+    state.wakeLockSentinel = sentinel;
+    els.bgWakelockBadge?.classList.remove("hidden");
+    sentinel.addEventListener("release", () => {
+      if (state.wakeLockSentinel === sentinel) {
+        state.wakeLockSentinel = null;
+        els.bgWakelockBadge?.classList.add("hidden");
+      }
+    });
+  } catch {
+    // Low-power mode or permission denied; silently skip wake lock.
+  }
+}
+
+function releaseWakeLock() {
+  const sentinel = state.wakeLockSentinel;
+  state.wakeLockSentinel = null;
+  els.bgWakelockBadge?.classList.add("hidden");
+  if (sentinel) {
+    sentinel.release().catch(() => {});
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && hasActiveBgWork()) {
+    void acquireWakeLock();
+  }
+});
+
 function syncBgTasksHeader() {
   if (!els.bgTasksPanel) return;
   const tasks = Array.from(state.bgTasks.values());
   if (tasks.length === 0) {
     els.bgTasksPanel.classList.add("hidden");
     els.bgTasksPanel.classList.remove("has-active");
+    releaseWakeLock();
+    document.title = DEFAULT_DOC_TITLE;
     return;
   }
   els.bgTasksPanel.classList.remove("hidden");
   let active = 0;
   let queued = 0;
   let done = 0;
+  let unsavedDone = 0;
   for (const t of tasks) {
     if (t.status === "running") active++;
     else if (t.status === "queued") queued++;
-    else if (t.status === "done") done++;
+    else if (t.status === "done") {
+      done++;
+      if (!t.saved) unsavedDone++;
+    }
   }
-  els.bgTasksPanel.classList.toggle("has-active", active > 0 || queued > 0);
+  const busyCount = active + queued;
+  els.bgTasksPanel.classList.toggle("has-active", busyCount > 0);
+  if (busyCount > 0) {
+    void acquireWakeLock();
+    document.title = `[下载中 ${busyCount}] ${DEFAULT_DOC_TITLE}`;
+  } else {
+    releaseWakeLock();
+    document.title = unsavedDone > 0 ? `[已就绪 ${unsavedDone}] ${DEFAULT_DOC_TITLE}` : DEFAULT_DOC_TITLE;
+  }
+
   const parts = [];
   if (active > 0) parts.push(`下载中 ${active}`);
   if (queued > 0) parts.push(`排队 ${queued}`);
@@ -755,6 +935,54 @@ function syncBgTasksHeader() {
   els.bgTasksClearBtn.classList.toggle("hidden", done === 0 && !tasks.some((t) => t.status === "error"));
   els.bgTasksList.classList.toggle("hidden", state.bgCollapsed);
   els.bgTasksToggleBtn.textContent = state.bgCollapsed ? "展开" : "收起";
+}
+
+function markBgTaskSaved(task) {
+  if (!task || !state.bgTasks.has(task.id)) return;
+  task.saved = true;
+  task.el.classList.add("done", "saved");
+  task.badgeEl.classList.remove("badge-accent", "badge-warn");
+  task.badgeEl.classList.add("badge-direct");
+  task.badgeEl.textContent = `${task.modeLabel} · 已保存 ✓`;
+  syncBgTasksHeader();
+}
+
+function releaseBgTaskMemory(task) {
+  if (!task || !state.bgTasks.has(task.id)) return;
+  removeBgTask(task.id);
+  showToast("已释放该视频内存", 2200);
+}
+
+function renderBgQueuedBody(task) {
+  task.bodyEl.classList.remove("hidden");
+  task.bodyEl.innerHTML = `
+    <div class="job-progress-head">
+      <span class="js-job-msg">排队中 · 等待前一个任务完成...</span>
+      <button class="btn btn-danger-soft btn-xs js-bg-cancel-q" type="button">取消</button>
+    </div>
+  `;
+  task.bodyEl.querySelector(".js-bg-cancel-q").addEventListener("click", () => removeBgTask(task.id));
+}
+
+function retryBgTask(taskId) {
+  const task = state.bgTasks.get(taskId);
+  if (!task || task.status !== "error") return;
+  task.status = "queued";
+  task.cancelled = false;
+  task.saved = false;
+  task.readyFile = null;
+  task.el.classList.remove("error", "done", "saved");
+  task.badgeEl.classList.remove("badge-warn", "badge-direct");
+  task.badgeEl.classList.add("badge-accent");
+  task.badgeEl.textContent = task.modeLabel;
+  renderBgQueuedBody(task);
+  if (!state.bgQueue.includes(taskId)) {
+    state.bgQueue.push(taskId);
+  }
+  state.bgCollapsed = false;
+  syncBgTasksHeader();
+  showToast("已重新加入后台下载队列", 2600);
+  void pumpBgQueue();
 }
 
 function removeBgTask(taskId) {
@@ -786,17 +1014,23 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
   for (const existing of state.bgTasks.values()) {
     if (existing.dedupeKey !== dedupeKey) continue;
     if (existing.status === "done" && existing.readyFile) {
-      shareFilesToPhotos([existing.readyFile]).catch((err) => {
-        if (err.name !== "AbortError") {
-          showToast("请点上方后台栏的绿色按钮保存", 3200);
-        }
-      });
+      shareFilesToPhotos([existing.readyFile])
+        .then(() => markBgTaskSaved(existing))
+        .catch((err) => {
+          if (err.name !== "AbortError") {
+            showToast("请点上方后台栏的绿色按钮保存", 3200);
+          }
+        });
       return existing;
     }
     if (existing.status === "queued" || existing.status === "running") {
       state.bgCollapsed = false;
       syncBgTasksHeader();
       showToast("该资源已在后台下载队列中，可继续贴新链接嗅探", 3000);
+      return existing;
+    }
+    if (existing.status === "error") {
+      retryBgTask(existing.id);
       return existing;
     }
   }
@@ -812,12 +1046,7 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
       </div>
       <button class="bg-task-remove" type="button" title="取消/移除并释放内存" aria-label="移除">×</button>
     </div>
-    <div class="job-progress-box bg-task-body" data-persist="1">
-      <div class="job-progress-head">
-        <span class="js-job-msg">排队中 · 等待前一个任务完成...</span>
-        <button class="btn btn-danger-soft btn-xs js-bg-cancel-q" type="button">取消</button>
-      </div>
-    </div>
+    <div class="job-progress-box bg-task-body" data-persist="1"></div>
   `;
   const badgeEl = card.querySelector(".js-bg-badge");
   const nameEl = card.querySelector(".bg-task-name");
@@ -831,8 +1060,10 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
     item: { ...item },
     mode,
     modeLabel,
+    sourcePageUrl: state.result?.page_url || els.urlInput.value.trim() || "",
     cookieSnapshot: els.customCookieInput.value.trim(),
     status: "queued",
+    saved: false,
     cancelled: false,
     readyFile: null,
     el: card,
@@ -841,8 +1072,8 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
     runner,
   };
 
+  renderBgQueuedBody(task);
   card.querySelector(".bg-task-remove").addEventListener("click", () => removeBgTask(taskId));
-  card.querySelector(".js-bg-cancel-q").addEventListener("click", () => removeBgTask(taskId));
 
   state.bgTasks.set(taskId, task);
   state.bgQueue.push(taskId);
@@ -879,9 +1110,11 @@ async function pumpBgQueue() {
       } else {
         task.status = "done";
         task.el.classList.add("done");
-        task.badgeEl.textContent = `${task.modeLabel} · 已就绪`;
-        task.badgeEl.classList.remove("badge-accent");
+        task.badgeEl.classList.remove("badge-accent", "badge-warn");
         task.badgeEl.classList.add("badge-direct");
+        task.badgeEl.textContent = task.saved
+          ? `${task.modeLabel} · 已保存 ✓`
+          : `${task.modeLabel} · 已就绪`;
       }
     } catch (err) {
       if (
@@ -898,11 +1131,28 @@ async function pumpBgQueue() {
         task.status = "error";
         task.el.classList.add("error");
         task.badgeEl.textContent = `${task.modeLabel} · 失败`;
-        task.badgeEl.classList.remove("badge-accent");
+        task.badgeEl.classList.remove("badge-accent", "badge-direct");
         task.badgeEl.classList.add("badge-warn");
         task.bodyEl.classList.remove("hidden");
-        task.bodyEl.innerHTML = `<div class="bg-task-err"></div>`;
+        task.bodyEl.innerHTML = `
+          <div class="bg-task-err-row">
+            <div class="bg-task-err"></div>
+            <div class="bg-task-err-actions">
+              <button class="btn btn-primary btn-xs js-bg-retry" type="button">重试</button>
+              ${task.sourcePageUrl ? `<button class="btn btn-glass btn-xs js-bg-resniff" type="button">重嗅原页</button>` : ""}
+            </div>
+          </div>
+        `;
         task.bodyEl.querySelector(".bg-task-err").textContent = err?.message || "后台下载失败";
+        task.bodyEl.querySelector(".js-bg-retry").addEventListener("click", () => retryBgTask(nextId));
+        const resniffBtn = task.bodyEl.querySelector(".js-bg-resniff");
+        if (resniffBtn && task.sourcePageUrl) {
+          resniffBtn.addEventListener("click", () => {
+            els.urlInput.value = task.sourcePageUrl;
+            syncClearButton();
+            runSniff(task.sourcePageUrl);
+          });
+        }
         showToast(err?.message || "后台下载失败", 3800);
       }
     } finally {
@@ -927,6 +1177,8 @@ async function runMp3ExtractInTask(task) {
       externalUrl,
       isVideo: false,
       readyFile: mp3File,
+      onSaved: () => markBgTaskSaved(task),
+      onRelease: () => releaseBgTaskMemory(task),
     });
     showToast(`后台 MP3 已就绪：${job.filename}，点上方绿色按钮保存`, 4000);
   } else {
@@ -957,6 +1209,16 @@ function formatSpeed(bytesPerSec) {
   if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
   if (bytesPerSec >= 1024) return `${Math.round(bytesPerSec / 1024)} KB/s`;
   return `${Math.round(bytesPerSec)} B/s`;
+}
+
+function formatEta(remainingBytes, bytesPerSec) {
+  if (!remainingBytes || remainingBytes <= 0 || !bytesPerSec || bytesPerSec < 1024) return "";
+  const sec = Math.max(1, Math.round(remainingBytes / bytesPerSec));
+  if (sec >= 3600) return "";
+  if (sec < 60) return `剩余约 ${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s > 0 ? `剩余约 ${m}分${s}秒` : `剩余约 ${m}分钟`;
 }
 
 function createSpeedMeter() {
@@ -1088,9 +1350,11 @@ async function downloadFileWithConcurrency(
     const modeTag = threads > 1 ? ` · ${threads}线程` : "";
     if (total > 0) {
       const pct = Math.min(99, Math.round((loaded / total) * 100));
+      const etaText = formatEta(total - loaded, bytesPerSec);
+      const etaSuffix = etaText ? ` · ${etaText}` : "";
       fillEl.classList.remove("indeterminate");
       fillEl.style.width = `${pct}%`;
-      msgEl.textContent = `${labelPrefix} ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}${speedSuffix}${modeTag}`;
+      msgEl.textContent = `${labelPrefix} ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)}${speedSuffix}${etaSuffix}${modeTag}`;
     } else {
       msgEl.textContent = `${labelPrefix} · 已接收 ${formatBytes(loaded)}${speedSuffix}`;
     }
@@ -1476,9 +1740,15 @@ async function downloadHlsDirectInBrowser(
     const pct = Math.min(98, Math.max(1, Math.round((doneCount / total) * 98)));
     if (onProgress) onProgress(pct);
     if (msgEl && fillEl) {
+      let etaSuffix = "";
+      if (doneCount >= 2 && doneCount < total && spd >= 1024) {
+        const estRemainingBytes = (loadedBytes / doneCount) * (total - doneCount);
+        const etaText = formatEta(estRemainingBytes, spd);
+        if (etaText) etaSuffix = ` · ${etaText}`;
+      }
       fillEl.classList.remove("indeterminate");
       fillEl.style.width = `${pct}%`;
-      msgEl.textContent = `直连拉片 ${pct}% (${doneCount}/${total}) · ${formatBytes(loadedBytes)}${spdSuffix} · 0云端流量`;
+      msgEl.textContent = `直连拉片 ${pct}% (${doneCount}/${total}) · ${formatBytes(loadedBytes)}${spdSuffix}${etaSuffix} · 0云端流量`;
     }
   };
 
@@ -1674,10 +1944,13 @@ async function runPhotosDownloadInTask(task) {
     isVideo: item.kind === "video",
     readyFile: file,
     lazySign: true,
+    onSaved: () => markBgTaskSaved(task),
+    onRelease: () => releaseBgTaskMemory(task),
   });
 
   try {
     await shareFilesToPhotos([file]);
+    markBgTaskSaved(task);
     showToast("请在系统面板点击「存储视频 / 存储图像」");
   } catch (err) {
     if (err.name === "AbortError") return;
@@ -1689,6 +1962,7 @@ async function runPhotosDownloadInTask(task) {
       const blobUrl = URL.createObjectURL(file);
       triggerNativeDownload(blobUrl, filename);
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+      markBgTaskSaved(task);
       showToast("当前环境不支持直接存相册，已直接保存本地标准 MP4 到「下载」", 3500);
       return;
     }
@@ -1857,7 +2131,16 @@ async function buildExternalDownloadUrl(rawDownloadUrl) {
 
 function renderDownloadGuideBox(
   box,
-  { filename, sizeBytes, externalUrl, isVideo, readyFile = null, lazySign = false }
+  {
+    filename,
+    sizeBytes,
+    externalUrl,
+    isVideo,
+    readyFile = null,
+    lazySign = false,
+    onSaved = null,
+    onRelease = null,
+  }
 ) {
   if (!box) return;
   box.classList.remove("hidden");
@@ -1887,6 +2170,7 @@ function renderDownloadGuideBox(
     saveBtn.addEventListener("click", async () => {
       try {
         await shareFilesToPhotos([readyFile]);
+        onSaved?.();
         showToast("已打开系统保存面板，可点「存储到“文件”」或「存储视频」");
       } catch (err) {
         if (err.name !== "AbortError") {
@@ -1895,6 +2179,15 @@ function renderDownloadGuideBox(
       }
     });
     actions.appendChild(saveBtn);
+
+    if (onRelease) {
+      const releaseBtn = document.createElement("button");
+      releaseBtn.type = "button";
+      releaseBtn.className = "btn btn-glass btn-sm";
+      releaseBtn.textContent = "释放内存";
+      releaseBtn.addEventListener("click", () => onRelease());
+      actions.appendChild(releaseBtn);
+    }
   }
 
   let absUrl = new URL(externalUrl, location.origin).href;
@@ -1995,9 +2288,12 @@ async function runFileDownloadInTask(task) {
           isVideo: true,
           readyFile: directFile,
           lazySign: true,
+          onSaved: () => markBgTaskSaved(task),
+          onRelease: () => releaseBgTaskMemory(task),
         });
         try {
           await navigator.share({ files: [directFile] });
+          markBgTaskSaved(task);
           showToast("请在系统面板选「存储到“文件”」或「存储视频」", 3500);
         } catch (err) {
           if (err.name === "NotAllowedError") {
@@ -2010,6 +2306,8 @@ async function runFileDownloadInTask(task) {
         const blobUrl = URL.createObjectURL(directFile);
         triggerNativeDownload(blobUrl, directFile.name);
         setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+        task.readyFile = null;
+        markBgTaskSaved(task);
         renderDownloadGuideBox(progressBox, {
           filename: directFile.name,
           sizeBytes: directFile.size,
@@ -2060,10 +2358,10 @@ async function runFileDownloadInTask(task) {
   try {
     const knownExactSize = item.size_estimated ? 0 : sizeBytes;
     const file = await fetchFileWithProgressBox(dlUrl, filename, mime, progressBox, knownExactSize);
-    task.readyFile = file;
     const blobUrl = URL.createObjectURL(file);
     triggerNativeDownload(blobUrl, filename);
     setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    markBgTaskSaved(task);
     renderDownloadGuideBox(progressBox, {
       filename,
       sizeBytes: file.size,
