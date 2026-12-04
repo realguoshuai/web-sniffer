@@ -687,7 +687,12 @@ class SnifferEngine:
                 self._playwright = None
 
     async def _create_guarded_context(
-        self, url: str, *, mobile_mode: bool, custom_cookie: str | None
+        self,
+        url: str,
+        *,
+        mobile_mode: bool,
+        custom_cookie: str | None,
+        block_heavy_assets: bool = False,
     ):
         browser = await self._ensure_browser()
         ua = MOBILE_UA if mobile_mode else DESKTOP_UA
@@ -718,6 +723,15 @@ class SnifferEngine:
             if scheme in {"data", "blob", "about"}:
                 await route.continue_()
                 return
+            if block_heavy_assets:
+                if route.request.resource_type == "font":
+                    await route.abort("blockedbyclient")
+                    return
+                # Do not let Chromium download megabytes of HLS/DASH segments while sniffing;
+                # we only need the .m3u8 playlist URL and headers.
+                if parsed.path.lower().endswith((".ts", ".m4s")):
+                    await route.abort("blockedbyclient")
+                    return
             host = (parsed.hostname or "").lower()
             cache_key = f"{scheme}://{host}"
             allowed = host_decision_cache.get(cache_key)
@@ -750,7 +764,7 @@ class SnifferEngine:
         if custom_cookie:
             req_headers["Cookie"] = custom_cookie
 
-        timeout = httpx.Timeout(connect=3.5, read=5.0, write=3.5, pool=3.5)
+        timeout = httpx.Timeout(connect=2.0, read=2.5, write=2.0, pool=2.0)
         current_url = url
         try:
             async with httpx.AsyncClient(
@@ -1110,7 +1124,10 @@ class SnifferEngine:
         started: float,
     ) -> SniffResult:
         context, ua = await self._create_guarded_context(
-            url, mobile_mode=mobile_mode, custom_cookie=custom_cookie
+            url,
+            mobile_mode=mobile_mode,
+            custom_cookie=custom_cookie,
+            block_heavy_assets=True,
         )
 
         # url -> (candidate_dict, headers)
@@ -1213,24 +1230,24 @@ class SnifferEngine:
                 await page.goto(
                     url,
                     wait_until="domcontentloaded",
-                    timeout=self._settings.sniff_timeout_ms,
+                    timeout=min(self._settings.sniff_timeout_ms, 15000),
                 )
             except Exception as exc:
                 warnings.append(f"页面加载未完全结束（已尝试提取已捕获资源）: {type(exc).__name__}")
 
             try:
-                await page.wait_for_load_state("networkidle", timeout=5000)
+                await page.wait_for_load_state("networkidle", timeout=1500)
             except Exception:
                 pass
 
             try:
                 await page.evaluate(
                     """async () => {
-                        const step = Math.max(window.innerHeight, 600);
-                        const maxScroll = Math.min(document.body.scrollHeight || 0, step * 5);
+                        const step = Math.max(window.innerHeight, 900);
+                        const maxScroll = Math.min(document.body.scrollHeight || 0, step * 3);
                         for (let y = 0; y <= maxScroll; y += step) {
                             window.scrollTo(0, y);
-                            await new Promise(r => setTimeout(r, 220));
+                            await new Promise(r => setTimeout(r, 80));
                         }
                         window.scrollTo(0, 0);
                     }"""
@@ -1244,7 +1261,20 @@ class SnifferEngine:
                 except Exception:
                     continue
 
-            await asyncio.sleep(2.2)
+            # Dynamic early-exit wait: once a video stream is captured, allow 0.6s grace to collect
+            # variant playlists / audio tracks, otherwise cap idle waiting at 1.6s.
+            wait_start = time.monotonic()
+            video_seen_at: float | None = None
+            while True:
+                now = time.monotonic()
+                if any(m["kind"] == "video" for m, _ in captured.values()):
+                    if video_seen_at is None:
+                        video_seen_at = now
+                    if now - video_seen_at >= 0.6:
+                        break
+                if now - wait_start >= 1.6:
+                    break
+                await asyncio.sleep(0.2)
 
             if pending_tasks:
                 await asyncio.gather(*list(pending_tasks), return_exceptions=True)
@@ -1494,15 +1524,39 @@ class SnifferEngine:
         raw_images: list[tuple[dict[str, Any], dict[str, str]]] = []
         raw_files: list[tuple[dict[str, Any], dict[str, str]]] = []
 
+        # Deduplicate & parallelize SSRF host DNS validation across all captured URLs.
+        unique_host_samples: dict[str, str] = {}
+        for meta, _ in captured.values():
+            if meta.get("source") == "magnet":
+                continue
+            parsed_u = urlparse(meta["url"])
+            hkey = f"{parsed_u.scheme.lower()}://{parsed_u.netloc.lower()}"
+            if hkey not in unique_host_samples:
+                unique_host_samples[hkey] = meta["url"]
+
+        host_allowed: dict[str, bool] = {}
+
+        async def _check_host(hkey: str, sample_url: str) -> None:
+            try:
+                await validate_public_url(
+                    sample_url, allow_private=self._settings.allow_private_urls
+                )
+                host_allowed[hkey] = True
+            except SSRFBlockedError:
+                host_allowed[hkey] = False
+
+        if unique_host_samples:
+            await asyncio.gather(
+                *(_check_host(hk, su) for hk, su in unique_host_samples.items())
+            )
+
         for meta, headers in captured.values():
             if meta.get("source") == "magnet":
                 raw_files.append((meta, headers))
                 continue
-            try:
-                await validate_public_url(
-                    meta["url"], allow_private=self._settings.allow_private_urls
-                )
-            except SSRFBlockedError:
+            parsed_u = urlparse(meta["url"])
+            hkey = f"{parsed_u.scheme.lower()}://{parsed_u.netloc.lower()}"
+            if not host_allowed.get(hkey, False):
                 continue
             if meta["kind"] == "video":
                 raw_videos.append((meta, headers))
@@ -1679,7 +1733,8 @@ class SnifferEngine:
             return confirmed
 
         probe_subset = to_probe[:MAX_PROBES_PER_KIND]
-        timeout = httpx.Timeout(connect=3.0, read=4.0, write=3.0, pool=3.0)
+        timeout = httpx.Timeout(connect=2.0, read=2.5, write=2.0, pool=2.0)
+        validated_hosts: set[str] = set()
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, verify=False
         ) as client:
@@ -1694,9 +1749,13 @@ class SnifferEngine:
                 current_url = meta["url"]
                 try:
                     for _ in range(4):
-                        await validate_public_url(
-                            current_url, allow_private=self._settings.allow_private_urls
-                        )
+                        parsed_u = urlparse(current_url)
+                        hkey = f"{parsed_u.scheme.lower()}://{parsed_u.netloc.lower()}"
+                        if hkey not in validated_hosts:
+                            await validate_public_url(
+                                current_url, allow_private=self._settings.allow_private_urls
+                            )
+                            validated_hosts.add(hkey)
                         req = client.build_request("GET", current_url, headers=probe_headers)
                         resp = await client.send(req, stream=True)
                         if resp.status_code in {301, 302, 303, 307, 308}:
@@ -1765,7 +1824,15 @@ class SnifferEngine:
                     return None
                 return None
 
-            probed = await asyncio.gather(*(probe_one(p) for p in probe_subset))
+            async def probe_bounded(
+                pair: tuple[dict[str, Any], dict[str, str]],
+            ) -> tuple[dict[str, Any], dict[str, str]] | None:
+                try:
+                    return await asyncio.wait_for(probe_one(pair), timeout=3.5)
+                except (asyncio.TimeoutError, Exception):
+                    return None
+
+            probed = await asyncio.gather(*(probe_bounded(p) for p in probe_subset))
 
         for item in probed:
             if item is not None:
@@ -1787,7 +1854,8 @@ class SnifferEngine:
         if not targets:
             return
 
-        timeout = httpx.Timeout(connect=2.0, read=2.5, write=2.0, pool=2.0)
+        timeout = httpx.Timeout(connect=1.5, read=2.0, write=1.5, pool=1.5)
+        validated_hosts: set[str] = set()
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, verify=False
         ) as client:
@@ -1795,9 +1863,13 @@ class SnifferEngine:
                 current_url = meta["url"]
                 try:
                     for _ in range(3):
-                        await validate_public_url(
-                            current_url, allow_private=self._settings.allow_private_urls
-                        )
+                        parsed_u = urlparse(current_url)
+                        hkey = f"{parsed_u.scheme.lower()}://{parsed_u.netloc.lower()}"
+                        if hkey not in validated_hosts:
+                            await validate_public_url(
+                                current_url, allow_private=self._settings.allow_private_urls
+                            )
+                            validated_hosts.add(hkey)
                         req = client.build_request(
                             "GET",
                             current_url,
@@ -1829,5 +1901,11 @@ class SnifferEngine:
                 except Exception:
                     return
 
-            await asyncio.gather(*(check_one(m) for m in targets))
+            async def check_bounded(meta: dict[str, Any]) -> None:
+                try:
+                    await asyncio.wait_for(check_one(meta), timeout=2.5)
+                except (asyncio.TimeoutError, Exception):
+                    return
+
+            await asyncio.gather(*(check_bounded(m) for m in targets))
 

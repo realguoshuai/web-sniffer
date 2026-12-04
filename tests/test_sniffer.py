@@ -1565,6 +1565,17 @@ def test_hls_concurrent_remux_discontinuity_and_aes128_faststart_mp4(tmp_path: P
         httpd.server_close()
 
 
+def test_ytdlp_dedicated_extractor_fast_precheck() -> None:
+    from backend.ytdlp_engine import has_dedicated_extractor
+
+    assert has_dedicated_extractor("https://x.com/demo/status/1234567890") is True
+    assert has_dedicated_extractor("https://www.bilibili.com/video/BV1xx411c7mD/") is True
+    assert has_dedicated_extractor("https://example.com/niche-movie/play/123.html") is False
+    assert has_dedicated_extractor("http://127.0.0.1:8000/page") is False
+    assert has_dedicated_extractor("") is False
+
+
+
 
 
 

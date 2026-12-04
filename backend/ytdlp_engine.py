@@ -10,6 +10,32 @@ import yt_dlp
 
 logger = logging.getLogger(__name__)
 
+_DEDICATED_EXTRACTORS: list[Any] | None = None
+
+
+def _get_dedicated_extractors() -> list[Any]:
+    global _DEDICATED_EXTRACTORS
+    if _DEDICATED_EXTRACTORS is None:
+        _DEDICATED_EXTRACTORS = [
+            ie
+            for ie in yt_dlp.extractor.gen_extractor_classes()
+            if getattr(ie, "IE_NAME", "") != "generic"
+        ]
+    return _DEDICATED_EXTRACTORS
+
+
+def has_dedicated_extractor(url: str) -> bool:
+    """Fast (<3ms after warm-up) regex check whether any non-generic yt-dlp extractor handles `url`."""
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    for ie in _get_dedicated_extractors():
+        try:
+            if ie.suitable(url):
+                return True
+        except Exception:
+            continue
+    return False
+
 
 @dataclass
 class YtDlpExtractedItem:
@@ -50,14 +76,16 @@ class _SilentLogger:
 
 
 def _extract_sync(url: str, custom_cookie: str | None = None) -> dict[str, Any] | None:
+    if not has_dedicated_extractor(url):
+        return None
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "logger": _SilentLogger(),
         "skip_download": True,
         "noplaylist": True,
-        "socket_timeout": 12,
-        "extractor_retries": 1,
+        "socket_timeout": 8,
+        "extractor_retries": 0,
         # Only match dedicated platform extractors; leave generic web pages to Playwright.
         "allowed_extractors": ["default", "-generic"],
     }
@@ -267,7 +295,7 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
 
 
 async def probe_with_ytdlp(
-    url: str, *, custom_cookie: str | None = None, timeout_seconds: float = 15.0
+    url: str, *, custom_cookie: str | None = None, timeout_seconds: float = 10.0
 ) -> YtDlpResult | None:
     try:
         info = await asyncio.wait_for(
