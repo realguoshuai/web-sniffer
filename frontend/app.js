@@ -1182,6 +1182,7 @@ async function downloadHlsDirectInBrowser(
     windowWaiters = [];
     for (const fn of list) fn();
   };
+  controller.signal.addEventListener("abort", wakeWindowWaiters, { once: true });
 
   const paintStatus = (finalDone = false) => {
     const spd = finalDone ? speedMeter.average(loadedBytes) : speedMeter.update(loadedBytes);
@@ -1245,17 +1246,37 @@ async function downloadHlsDirectInBrowser(
       const idx = nextFetchIdx++;
       if (idx >= total) return;
 
-      const bytes = await fetchCorsBytes(segments[idx].url, controller.signal, 2);
-      loadedBytes += bytes.byteLength;
-      doneCount++;
-
-      if (maxBytes > 0 && loadedBytes > maxBytes) {
-        const err = new Error("TOO_LARGE_FOR_RAM");
-        err.actualSize = Math.round((loadedBytes / doneCount) * total);
-        fatalErr = err;
+      let bytes;
+      try {
+        bytes = await fetchCorsBytes(segments[idx].url, controller.signal, 2);
+      } catch (err) {
+        if (!fatalErr) fatalErr = err;
         controller.abort();
         wakeWindowWaiters();
         throw err;
+      }
+      loadedBytes += bytes.byteLength;
+      doneCount++;
+
+      // Early size guard after 3 segments (~4 MB) so >150 MB videos don't waste 150 MB before bailing out.
+      if (maxBytes > 0) {
+        let tooLargeEst = 0;
+        if (loadedBytes > maxBytes) {
+          tooLargeEst = Math.round((loadedBytes / doneCount) * total);
+        } else if (doneCount === 3 && total >= 6) {
+          const projected = Math.round((loadedBytes / 3) * total);
+          if (projected > maxBytes * 1.1) {
+            tooLargeEst = projected;
+          }
+        }
+        if (tooLargeEst > 0) {
+          const err = new Error("TOO_LARGE_FOR_RAM");
+          err.actualSize = tooLargeEst;
+          if (!fatalErr) fatalErr = err;
+          controller.abort();
+          wakeWindowWaiters();
+          throw err;
+        }
       }
 
       readyBufs.set(idx, bytes);
@@ -1399,13 +1420,13 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
         btn.classList.add("btn-success", "ready");
         if (!isIconBtn) btn.textContent = "已就绪 · 点此存相册";
         if (progressBox) {
-          const externalUrl = await buildExternalDownloadUrl(`${mediaUrl}?download=1`);
           renderDownloadGuideBox(progressBox, {
             filename,
             sizeBytes: file.size,
-            externalUrl,
+            externalUrl: `${mediaUrl}?download=1`,
             isVideo: item.kind === "video",
             readyFile: file,
+            lazySign: true,
           });
         }
         showToast("文件已就绪，再轻点一次绿色按钮即可存入相册", 4000);
@@ -1508,7 +1529,10 @@ async function buildExternalDownloadUrl(rawDownloadUrl) {
   return rawDownloadUrl;
 }
 
-function renderDownloadGuideBox(box, { filename, sizeBytes, externalUrl, isVideo, readyFile = null }) {
+function renderDownloadGuideBox(
+  box,
+  { filename, sizeBytes, externalUrl, isVideo, readyFile = null, lazySign = false }
+) {
   if (!box) return;
   box.classList.remove("hidden");
   const sizeText = sizeBytes ? ` (${formatBytes(sizeBytes)})` : "";
@@ -1547,7 +1571,7 @@ function renderDownloadGuideBox(box, { filename, sizeBytes, externalUrl, isVideo
     actions.appendChild(saveBtn);
   }
 
-  const absUrl = new URL(externalUrl, location.origin).href;
+  let absUrl = new URL(externalUrl, location.origin).href;
   const link = document.createElement("a");
   link.href = toSafariExternalHref(absUrl);
   if (!isIOSDevice()) {
@@ -1558,6 +1582,13 @@ function renderDownloadGuideBox(box, { filename, sizeBytes, externalUrl, isVideo
   link.className = readyFile ? "btn btn-glass btn-sm" : "btn btn-primary btn-sm";
   link.textContent = isIOSDevice() ? "在 Safari 打开并下载" : "重新下载文件";
   actions.appendChild(link);
+
+  if (lazySign && !externalUrl.includes("dl_token=")) {
+    buildExternalDownloadUrl(externalUrl).then((signed) => {
+      absUrl = new URL(signed, location.origin).href;
+      link.href = toSafariExternalHref(absUrl);
+    });
+  }
 
   if (isIOSDevice()) {
     const copyBtn = document.createElement("button");
@@ -1630,14 +1661,14 @@ async function handleSaveToFile(item, btn, progressBox = null) {
           progressBox,
           maxBytes: INLINE_FILE_PROGRESS_LIMIT_BYTES,
         });
-        const externalUrl = await buildExternalDownloadUrl(dlUrl);
         if (isIOSDevice() && navigator.canShare && navigator.canShare({ files: [directFile] })) {
           renderDownloadGuideBox(progressBox, {
             filename: directFile.name,
             sizeBytes: directFile.size,
-            externalUrl,
+            externalUrl: dlUrl,
             isVideo: true,
             readyFile: directFile,
+            lazySign: true,
           });
           try {
             await navigator.share({ files: [directFile] });
@@ -1656,8 +1687,9 @@ async function handleSaveToFile(item, btn, progressBox = null) {
           renderDownloadGuideBox(progressBox, {
             filename: directFile.name,
             sizeBytes: directFile.size,
-            externalUrl,
+            externalUrl: dlUrl,
             isVideo: true,
+            lazySign: true,
           });
           showToast(`直连封装完成（0云端流量）：${directFile.name}`, 3500);
         }
