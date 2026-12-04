@@ -397,8 +397,23 @@ function renderResult() {
 function runMediaJob(item, kind, progressHost) {
   const cacheKey = `${item.id}:${kind}`;
   const existing = state.completedJobs.get(cacheKey);
-  if (existing) {
-    return Promise.resolve(existing);
+  if (existing && existing.download_url) {
+    return fetch(existing.download_url, {
+      credentials: "same-origin",
+      headers: { Range: "bytes=0-0" },
+    })
+      .then((res) => {
+        if (res.ok || res.status === 206) {
+          res.body?.cancel?.().catch(() => {});
+          return existing;
+        }
+        state.completedJobs.delete(cacheKey);
+        return runMediaJob(item, kind, progressHost);
+      })
+      .catch(() => {
+        state.completedJobs.delete(cacheKey);
+        return runMediaJob(item, kind, progressHost);
+      });
   }
 
   return new Promise(async (resolve, reject) => {
@@ -537,10 +552,6 @@ function renderVideos(videos) {
       tags.push(`<span class="badge badge-warn">超大文件 · 走 Safari 下载</span>`);
     }
 
-    const hlsStreamBtnHtml = video.is_hls
-      ? `<a class="btn btn-soft btn-sm js-hls-stream" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center" title="边拉片边封装直达浏览器下载，免等100%封装完成">⚡ 边封边下</a>`
-      : "";
-
     let videoActionsHtml = "";
     if (isHugeForIOS && !video.requires_job) {
       videoActionsHtml = `
@@ -552,7 +563,6 @@ function renderVideos(videos) {
       `;
     } else if (isHugeForIOS && video.requires_job) {
       videoActionsHtml = `
-        ${hlsStreamBtnHtml}
         <button class="btn btn-primary btn-sm js-file" type="button">合成后 Safari 下载</button>
         <button class="btn btn-soft btn-sm js-photos" type="button">强行存相册</button>
         <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
@@ -563,7 +573,6 @@ function renderVideos(videos) {
         <button class="btn btn-glass btn-sm js-preview" type="button">预览</button>
         <button class="btn btn-primary btn-sm js-photos" type="button">存到相册</button>
         <button class="btn btn-glass btn-sm js-file" type="button">${video.direct_ok && !video.requires_job ? "手机直下" : "存到文件"}</button>
-        ${hlsStreamBtnHtml}
         <button class="btn btn-soft btn-sm js-mp3" type="button">提 MP3</button>
       `;
     }
@@ -592,7 +601,6 @@ function renderVideos(videos) {
     const mp3Btn = card.querySelector(".js-mp3");
     const safariDirectLink = card.querySelector(".js-safari-direct");
     const safariCopyBtn = card.querySelector(".js-safari-copy");
-    const hlsStreamLink = card.querySelector(".js-hls-stream");
 
     previewBtn.addEventListener("click", () =>
       handleVideoPreview(video, previewWrap, previewBtn, progressBox)
@@ -616,19 +624,6 @@ function renderVideos(videos) {
         rawProxyUrl: `/api/media/${video.id}?download=1`,
         directOk: Boolean(video.direct_ok),
         directUrl: video.url,
-      });
-    }
-    if (hlsStreamLink) {
-      const rawStreamUrl = `/api/media/${video.id}/stream-mp4`;
-      hlsStreamLink.href = toSafariExternalHref(new URL(rawStreamUrl, location.origin).href);
-      if (!isIOSDevice()) {
-        hlsStreamLink.download = `${video.filename.replace(/\.[^.]+$/, "")}.mp4`;
-      }
-      buildExternalDownloadUrl(rawStreamUrl).then((signedUrl) => {
-        hlsStreamLink.href = toSafariExternalHref(new URL(signedUrl, location.origin).href);
-      });
-      hlsStreamLink.addEventListener("click", () => {
-        showToast("已启动边封边下（流式 MP4 直达浏览器下载，不等待完整封装）", 4000);
       });
     }
     mp3Btn.addEventListener("click", () =>

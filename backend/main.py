@@ -335,18 +335,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get("/api/media/{media_id}/stream-mp4")
-    async def stream_media_mp4(
-        media_id: str,
-        request: Request,
-        dl_token: str | None = None,
-    ) -> StreamingResponse:
-        require_download_auth(request, media_id, dl_token)
-        stored = store.get(media_id)
-        if not stored:
-            raise HTTPException(status_code=404, detail="资源已过期，请重新嗅探该网页")
-        return await media_service.stream_hls_fmp4(stored)
-
     @app.get("/api/media/{media_id}")
     async def get_media(
         media_id: str,

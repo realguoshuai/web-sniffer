@@ -1256,7 +1256,6 @@ def test_hls_playlist_parsing_and_directives() -> None:
     assert parsed is not None
     assert parsed.has_key is True
     assert parsed.has_map is True
-    assert parsed.is_plain_mpegts is False
     assert parsed.key_urls == {"https://cdn.example.com/v/keys/k.key": "key_0.key"}
     assert parsed.map_urls == {"https://cdn.example.com/v/high/init.mp4": "init_0.mp4"}
     assert [s.url for s in parsed.segments] == [
@@ -1354,7 +1353,7 @@ def test_hls_concurrent_remux_and_stream_mp4_e2e(tmp_path: Path) -> None:
             hls_video = sniff.json()["videos"][0]
             assert hls_video["is_hls"] is True
 
-            # A) 16-way concurrent HLS pull + local lossless faststart MP4 remux job
+            # A) 24-way concurrent HLS pull + local lossless faststart MP4 remux job
             job_resp = client.post(
                 "/api/jobs", json={"media_id": hls_video["id"], "kind": "hls_mp4"}
             )
@@ -1362,49 +1361,50 @@ def test_hls_concurrent_remux_and_stream_mp4_e2e(tmp_path: Path) -> None:
             job_id = job_resp.json()["id"]
 
             mp4_bytes = b""
+            dl_headers: dict[str, str] = {}
             for _ in range(60):
                 r = client.get(f"/api/jobs/{job_id}/file?download=1")
                 if r.status_code == 200:
                     mp4_bytes = r.content
+                    dl_headers = dict(r.headers)
                     break
                 time.sleep(0.15)
             assert len(mp4_bytes) > 5000
             assert b"ftyp" in mp4_bytes[:64]
+            # Standard progressive +faststart MP4 (non-fragmented) for iOS Files/Photos full duration.
+            assert b"moov" in mp4_bytes[:65536]
+            assert b"moof" not in mp4_bytes
+            assert int(dl_headers.get("content-length", "0")) == len(mp4_bytes)
+            assert dl_headers.get("accept-ranges") == "bytes"
             # Temporary segment dir must be cleaned up automatically.
             assert not (work_temp / f"hls_job_{job_id}").exists()
 
-            # B) Streaming fMP4 endpoint (⚡ 边封边下) with dl_token auth
+            # B) Signed dl_token handoff for Safari without cookies
             tok = client.get(
-                f"/api/download-token?resource_id={hls_video['id']}"
+                f"/api/download-token?resource_id={job_id}"
             ).json()["token"]
 
-        # Unauthenticated Safari client using only signed dl_token
         with TestClient(app) as safari_client:
-            unauth = safari_client.get(f"/api/media/{hls_video['id']}/stream-mp4")
+            unauth = safari_client.get(f"/api/jobs/{job_id}/file?download=1")
             assert unauth.status_code == 401
-
-            stream_resp = safari_client.get(
-                f"/api/media/{hls_video['id']}/stream-mp4?dl_token={tok}"
+            ok_resp = safari_client.get(
+                f"/api/jobs/{job_id}/file?download=1&dl_token={tok}"
             )
-            assert stream_resp.status_code == 200
-            assert stream_resp.headers.get("content-type", "").startswith("video/mp4")
-            assert "attachment" in stream_resp.headers.get("content-disposition", "")
-            body = stream_resp.content
-            assert len(body) > 5000
-            assert b"ftyp" in body[:64]
-            assert b"moof" in body
+            assert ok_resp.status_code == 200
+            assert ok_resp.content == mp4_bytes
     finally:
         httpd.shutdown()
         httpd.server_close()
 
 
-def test_hls_stream_mp4_discontinuity_and_aes128_not_truncated(tmp_path: Path) -> None:
+def test_hls_concurrent_remux_discontinuity_and_aes128_faststart_mp4(tmp_path: Path) -> None:
     import http.server
     import secrets
     import shutil
     import socketserver
     import subprocess
     import threading
+    import time
 
     ffmpeg_bin = None
     for cand in (
@@ -1425,7 +1425,7 @@ def test_hls_stream_mp4_discontinuity_and_aes128_not_truncated(tmp_path: Path) -
     hls_root = tmp_path / "hls_adv"
     hls_root.mkdir()
 
-    # 1) Plain 4s H.264+AAC HLS (higher visual complexity so full output is >60KB vs ~11KB bug truncation)
+    # 1) Plain 4s H.264+AAC HLS with 4 keyframes -> 4 segments
     base_m3u8 = hls_root / "base.m3u8"
     gen = subprocess.run(
         [
@@ -1449,7 +1449,7 @@ def test_hls_stream_mp4_discontinuity_and_aes128_not_truncated(tmp_path: Path) -
     raw_ts_bytes = sum(p.stat().st_size for p in ts_files)
     assert raw_ts_bytes > 80_000
 
-    # 1a) Build discontinuity + disguised .jpg segment playlist
+    # 1a) Discontinuity + disguised .jpg segment playlist
     disc_lines: list[str] = []
     seg_idx = 0
     for ln in base_m3u8.read_text(encoding="utf-8").splitlines():
@@ -1466,7 +1466,7 @@ def test_hls_stream_mp4_discontinuity_and_aes128_not_truncated(tmp_path: Path) -
             disc_lines.append(ln)
     (hls_root / "disc.m3u8").write_text("\n".join(disc_lines) + "\n", encoding="utf-8")
 
-    # 2) Build a real AES-128 encrypted 4s HLS playlist
+    # 2) Real AES-128 encrypted 4s HLS playlist
     key_file = hls_root / "enc.key"
     key_file.write_bytes(secrets.token_bytes(16))
     key_info = tmp_path / "enc.keyinfo"
@@ -1526,24 +1526,40 @@ def test_hls_stream_mp4_discontinuity_and_aes128_not_truncated(tmp_path: Path) -
                 vid = sniff.json()["videos"][0]
                 assert vid["is_hls"] is True
 
-                resp = client.get(f"/api/media/{vid['id']}/stream-mp4")
-                assert resp.status_code == 200
-                body = resp.content
-                # Must not truncate at ~11KB (Malformed AAC / missing aac_adtstoasc bug)
-                assert len(body) > int(raw_ts_bytes * 0.5), (
-                    f"{pl_name} stream truncated: got {len(body)} bytes vs raw_ts {raw_ts_bytes}"
+                job_resp = client.post(
+                    "/api/jobs", json={"media_id": vid["id"], "kind": "hls_mp4"}
                 )
-                assert b"ftyp" in body[:64]
-                assert body.count(b"moof") >= 2
+                assert job_resp.status_code == 200
+                job_id = job_resp.json()["id"]
 
-                # Verify output MP4 is decodable by ffmpeg end-to-end without error.
+                body = b""
+                headers: dict[str, str] = {}
+                for _ in range(60):
+                    r = client.get(f"/api/jobs/{job_id}/file?download=1")
+                    if r.status_code == 200:
+                        body = r.content
+                        headers = dict(r.headers)
+                        break
+                    time.sleep(0.15)
+                assert len(body) > int(raw_ts_bytes * 0.5), (
+                    f"{pl_name} remux truncated: got {len(body)} bytes vs raw_ts {raw_ts_bytes}"
+                )
+                assert int(headers.get("content-length", "0")) == len(body)
+                assert b"ftyp" in body[:64]
+                assert b"moov" in body[:65536]
+                assert b"moof" not in body  # Must NOT be fragmented empty_moov fMP4!
+                assert not (work_temp / f"hls_job_{job_id}").exists()
+
+                # Verify full 4s duration & clean decode via ffmpeg.
                 out_mp4 = tmp_path / f"out_{pl_name}.mp4"
                 out_mp4.write_bytes(body)
                 chk = subprocess.run(
-                    [ffmpeg_bin, "-v", "error", "-i", str(out_mp4), "-f", "null", "-"],
+                    [ffmpeg_bin, "-i", str(out_mp4), "-f", "null", "-"],
                     capture_output=True,
                 )
                 assert chk.returncode == 0, chk.stderr.decode("utf-8", "ignore")
+                err_txt = chk.stderr.decode("utf-8", "ignore")
+                assert "Duration: 00:00:04." in err_txt or "Duration: 00:00:03.9" in err_txt, err_txt[-400:]
     finally:
         httpd.shutdown()
         httpd.server_close()

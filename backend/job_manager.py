@@ -14,7 +14,11 @@ from typing import Any, AsyncIterator
 import yt_dlp
 
 from backend.config import Settings
-from backend.media_service import _format_ffmpeg_headers, download_hls_to_local_dir
+from backend.media_service import (
+    HLS_CONCURRENCY,
+    _format_ffmpeg_headers,
+    download_hls_to_local_dir,
+)
 from backend.novel_engine import (
     ChapterLink,
     MAX_NOVEL_CHAPTERS,
@@ -418,7 +422,7 @@ class JobManager:
             pct = min(88, max(1, int((done / max(1, total)) * 88)))
             speed_str = f" · {_format_mb(int(speed_bps))}/s" if speed_bps > 0 else ""
             job.progress = pct
-            job.message = f"16线程拉片 {pct}% ({done}/{total}) · {_format_mb(total_bytes)}{speed_str}"
+            job.message = f"{HLS_CONCURRENCY}线程拉片 {pct}% ({done}/{total}) · {_format_mb(total_bytes)}{speed_str}"
             self._notify(job)
 
         job.progress = 1
@@ -501,6 +505,7 @@ class JobManager:
                         "-nostats",
                         "-progress", "pipe:1",
                         "-y",
+                        "-allowed_extensions", "ALL",
                         "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
                         "-http_persistent", "1",
                         "-multiple_requests", "1",
