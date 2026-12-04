@@ -378,7 +378,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         @app.get("/", include_in_schema=False)
         async def serve_index() -> FileResponse:
-            return FileResponse(FRONTEND_DIR / "index.html")
+            return FileResponse(
+                FRONTEND_DIR / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
 
         @app.get("/manifest.json", include_in_schema=False)
         async def serve_manifest() -> FileResponse:

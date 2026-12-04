@@ -1691,6 +1691,204 @@ if (remuxer.videoWidth !== 480 || remuxer.videoHeight !== 270) {{
     assert "Duration: 00:00:04." in chk.stderr or "Duration: 00:00:03.9" in chk.stderr, chk.stderr[-400:]
 
 
+def test_index_html_disables_stale_ios_cache(tmp_path: Path) -> None:
+    cfg = Settings(access_pin="", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        res = client.get("/")
+        assert res.status_code == 200
+        cc = res.headers.get("cache-control", "").lower()
+        assert "no-store" in cc and "no-cache" in cc, f"Expected no-store/no-cache, got: {cc!r}"
+
+
+def test_bg_queue_multi_tasks_abort_protection_reshare_and_redownload(tmp_path: Path) -> None:
+    import json
+    import socket
+    import threading
+    import time
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    # Pick an ephemeral free port.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    cfg = Settings(access_pin="", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(40):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            ctx = browser.new_context(
+                viewport={"width": 390, "height": 844},
+                user_agent=(
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) "
+                    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+                ),
+            )
+            page = ctx.new_page()
+            # Stub iOS Web Share API + simulate unexpected browser AbortError on first vid_1 fetch.
+            page.add_init_script(
+                """
+                window.__shareCalls = [];
+                window.__sharePlan = ["NotAllowedError", "NotAllowedError", "ok", "AbortError", "ok"];
+                navigator.canShare = (data) => Boolean(data && data.files && data.files.length > 0);
+                navigator.share = async (data) => {
+                  const f = data?.files?.[0] || null;
+                  window.__shareCalls.push({ file: f, name: f?.name || "", size: f?.size || 0 });
+                  const action = window.__sharePlan.shift() || "ok";
+                  if (action === "NotAllowedError") {
+                    const e = new Error("Not allowed");
+                    e.name = "NotAllowedError";
+                    throw e;
+                  }
+                  if (action === "AbortError") {
+                    const e = new Error("Share canceled");
+                    e.name = "AbortError";
+                    throw e;
+                  }
+                };
+                window.__vid1FetchCount = 0;
+                const origFetch = window.fetch.bind(window);
+                window.fetch = async (input, init) => {
+                  const u = typeof input === "string" ? input : input.url;
+                  if (u.includes("/api/media/vid_1")) {
+                    window.__vid1FetchCount += 1;
+                    if (window.__vid1FetchCount === 1) {
+                      const e = new Error("Suspended by iOS");
+                      e.name = "AbortError";
+                      throw e;
+                    }
+                  }
+                  return origFetch(input, init);
+                };
+                """
+            )
+
+            sniff_idx = {"n": 0}
+            media_hits = {"vid_1": 0, "vid_2": 0, "vid_3": 0}
+
+            def handle_sniff(route):
+                sniff_idx["n"] += 1
+                n = sniff_idx["n"]
+                payload = {
+                    "page_url": f"https://example.com/v{n}",
+                    "page_title": f"Page {n}",
+                    "elapsed_ms": 80,
+                    "warnings": [],
+                    "videos": [
+                        {
+                            "id": f"vid_{n}",
+                            "kind": "video",
+                            "url": f"https://cdn.example.com/v{n}.mp4",
+                            "mime": "video/mp4",
+                            "ext": "mp4",
+                            "is_hls": False,
+                            "requires_job": False,
+                            "direct_ok": False,
+                            "size": 2048,
+                            "size_estimated": False,
+                            "source": "network",
+                            "filename": f"video_{n}.mp4",
+                        }
+                    ],
+                    "audios": [],
+                    "images": [],
+                    "files": [],
+                }
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+            def handle_media(route):
+                url = route.request.url
+                for key in media_hits:
+                    if f"/api/media/{key}" in url:
+                        media_hits[key] += 1
+                route.fulfill(
+                    status=200,
+                    content_type="video/mp4",
+                    headers={"Content-Length": "2048"},
+                    body=b"M" * 2048,
+                )
+
+            page.route("**/api/sniff", handle_sniff)
+            page.route("**/api/media/**", handle_media)
+            page.route(
+                "**/api/download-token**",
+                lambda r: r.fulfill(status=200, content_type="application/json", body='{"token":"tok"}'),
+            )
+
+            page.goto(f"http://127.0.0.1:{port}/")
+
+            # Enqueue 3 videos across 3 sniffs.
+            for idx in (1, 2, 3):
+                page.fill("#url-input", f"https://example.com/v{idx}")
+                page.click("#sniff-btn")
+                page.wait_for_selector(f".media-name:has-text('video_{idx}.mp4')")
+                page.click(".js-photos")
+                page.wait_for_timeout(120)
+
+            # Wait for queue to settle (vid_1 failed by non-user AbortError, vid_2 & vid_3 done).
+            page.wait_for_timeout(1000)
+
+            cards = page.locator("#bg-tasks-list .bg-task-item")
+            assert cards.count() == 3, f"Expected all 3 queued cards preserved, got {cards.count()}"
+            names = [cards.nth(i).locator(".bg-task-name").inner_text() for i in range(3)]
+            assert names == ["video_1.mp4", "video_2.mp4", "video_3.mp4"], f"Unexpected order: {names}"
+            assert "(3)" in page.locator("#bg-tasks-summary").inner_text()
+            assert cards.nth(0).locator(".js-bg-retry").count() == 1
+
+            # Test repeated "保存到「文件」/ 相册" clicks on video_2 (card index 1):
+            # 1st click succeeds ("ok"), 2nd click gets AbortError and must show toast + pass fresh File object.
+            save_btn = cards.nth(1).locator("button.btn-success")
+            save_btn.click()
+            page.wait_for_timeout(150)
+            save_btn.click()
+            page.wait_for_timeout(150)
+
+            distinct_files = page.evaluate(
+                """() => {
+                  const calls = window.__shareCalls.filter(c => c.name === "video_2.mp4");
+                  if (calls.length < 3) return { ok: false, count: calls.length };
+                  const uniqueRefs = new Set(calls.map(c => c.file));
+                  return { ok: uniqueRefs.size === calls.length, count: calls.length, unique: uniqueRefs.size };
+                }"""
+            )
+            assert distinct_files["ok"], f"Expected fresh File instance per share call: {distinct_files}"
+            toast_text = page.locator("#toast").inner_text()
+            assert "取消" in toast_text or "再次点击" in toast_text, f"AbortError swallowed silently; toast={toast_text!r}"
+
+            # Test "重新下载" on completed card video_2.
+            before_hits = media_hits["vid_2"]
+            redl_btn = cards.nth(1).locator(".js-bg-redownload")
+            assert redl_btn.count() == 1, "Completed card must offer a '重新下载' button"
+            redl_btn.click()
+            page.wait_for_timeout(600)
+            assert media_hits["vid_2"] > before_hits, "Clicking '重新下载' must re-fetch the media"
+
+            # Test one-click "重试" on video_1 (which failed due to non-user AbortError).
+            before_v1_hits = media_hits["vid_1"]
+            cards.nth(0).locator(".js-bg-retry").click()
+            page.wait_for_timeout(600)
+            assert media_hits["vid_1"] > before_v1_hits, "Clicking '重试' must retry video_1"
+            assert "done" in (cards.nth(0).get_attribute("class") or "")
+
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
+
 
 
 

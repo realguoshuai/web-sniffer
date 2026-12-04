@@ -931,10 +931,26 @@ function syncBgTasksHeader() {
   if (active > 0) parts.push(`下载中 ${active}`);
   if (queued > 0) parts.push(`排队 ${queued}`);
   if (done > 0) parts.push(`已就绪 ${done}`);
-  els.bgTasksSummary.textContent = parts.length ? `后台下载 · ${parts.join(" · ")}` : `后台下载 (${tasks.length})`;
+  els.bgTasksSummary.textContent = parts.length
+    ? `后台下载 (${tasks.length}) · ${parts.join(" · ")}`
+    : `后台下载 (${tasks.length})`;
   els.bgTasksClearBtn.classList.toggle("hidden", done === 0 && !tasks.some((t) => t.status === "error"));
   els.bgTasksList.classList.toggle("hidden", state.bgCollapsed);
   els.bgTasksToggleBtn.textContent = state.bgCollapsed ? "展开" : "收起";
+
+  const seqEls = els.bgTasksList.querySelectorAll(".bg-task-seq");
+  seqEls.forEach((el, idx) => {
+    el.textContent = `#${idx + 1}`;
+  });
+}
+
+function flashBgTaskCard(task) {
+  if (!task?.el) return;
+  task.el.classList.remove("flash-highlight");
+  void task.el.offsetWidth;
+  task.el.classList.add("flash-highlight");
+  task.el.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  setTimeout(() => task.el.classList.remove("flash-highlight"), 1200);
 }
 
 function markBgTaskSaved(task) {
@@ -964,9 +980,15 @@ function renderBgQueuedBody(task) {
   task.bodyEl.querySelector(".js-bg-cancel-q").addEventListener("click", () => removeBgTask(task.id));
 }
 
-function retryBgTask(taskId) {
+function restartBgTask(taskId) {
   const task = state.bgTasks.get(taskId);
-  if (!task || task.status !== "error") return;
+  if (!task || (task.status !== "error" && task.status !== "done")) return;
+  const cachePrefix = `${task.item.id}:`;
+  for (const key of Array.from(state.completedJobs.keys())) {
+    if (key.startsWith(cachePrefix)) {
+      state.completedJobs.delete(key);
+    }
+  }
   task.status = "queued";
   task.cancelled = false;
   task.saved = false;
@@ -981,6 +1003,7 @@ function retryBgTask(taskId) {
   }
   state.bgCollapsed = false;
   syncBgTasksHeader();
+  flashBgTaskCard(task);
   showToast("已重新加入后台下载队列", 2600);
   void pumpBgQueue();
 }
@@ -1013,25 +1036,44 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
   const dedupeKey = `${item.id}:${mode}`;
   for (const existing of state.bgTasks.values()) {
     if (existing.dedupeKey !== dedupeKey) continue;
+    state.bgCollapsed = false;
+    syncBgTasksHeader();
+    flashBgTaskCard(existing);
+
     if (existing.status === "done" && existing.readyFile) {
       shareFilesToPhotos([existing.readyFile])
-        .then(() => markBgTaskSaved(existing))
+        .then(() => {
+          markBgTaskSaved(existing);
+          showToast("已再次打开系统保存面板，可点「存储视频 / 存储到文件」");
+        })
         .catch((err) => {
-          if (err.name !== "AbortError") {
-            showToast("请点上方后台栏的绿色按钮保存", 3200);
+          if (err.name === "AbortError") {
+            showToast("已取消本次保存面板，可随时再点保存或点后台卡片「重新下载」", 3200);
+          } else if (err.name === "ShareBusyError") {
+            showToast("系统保存面板正在打开中，请稍候...", 2000);
+          } else if (err.message === "UNSUPPORTED_SHARE") {
+            const blobUrl = URL.createObjectURL(existing.readyFile);
+            triggerNativeDownload(blobUrl, existing.readyFile.name);
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+            markBgTaskSaved(existing);
+            showToast("已再次保存本地文件到「下载」", 3000);
+          } else {
+            showToast("请点上方后台栏的绿色按钮保存，或点「重新下载」", 3400);
           }
         });
-      return existing;
+      return { task: existing, queued: false };
+    }
+    if (existing.status === "done") {
+      restartBgTask(existing.id);
+      return { task: existing, queued: true };
     }
     if (existing.status === "queued" || existing.status === "running") {
-      state.bgCollapsed = false;
-      syncBgTasksHeader();
       showToast("该资源已在后台下载队列中，可继续贴新链接嗅探", 3000);
-      return existing;
+      return { task: existing, queued: false };
     }
     if (existing.status === "error") {
-      retryBgTask(existing.id);
-      return existing;
+      restartBgTask(existing.id);
+      return { task: existing, queued: true };
     }
   }
 
@@ -1041,6 +1083,7 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
   card.innerHTML = `
     <div class="bg-task-top">
       <div class="bg-task-name-wrap">
+        <span class="bg-task-seq"></span>
         <span class="badge badge-accent js-bg-badge"></span>
         <span class="bg-task-name"></span>
       </div>
@@ -1072,12 +1115,23 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
     runner,
   };
 
+  // Mark explicit user cancellation in capture phase before inner cancel listeners abort fetches.
+  bodyEl.addEventListener(
+    "click",
+    (e) => {
+      if (e.target.closest(".js-job-cancel")) {
+        task.cancelled = true;
+      }
+    },
+    true
+  );
+
   renderBgQueuedBody(task);
   card.querySelector(".bg-task-remove").addEventListener("click", () => removeBgTask(taskId));
 
   state.bgTasks.set(taskId, task);
   state.bgQueue.push(taskId);
-  els.bgTasksList.prepend(card);
+  els.bgTasksList.append(card);
   state.bgCollapsed = false;
   syncBgTasksHeader();
 
@@ -1088,7 +1142,7 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
   }
 
   void pumpBgQueue();
-  return task;
+  return { task, queued: true };
 }
 
 async function pumpBgQueue() {
@@ -1117,12 +1171,9 @@ async function pumpBgQueue() {
           : `${task.modeLabel} · 已就绪`;
       }
     } catch (err) {
-      if (
-        task.cancelled ||
-        err?.name === "AbortError" ||
-        err?.message === "已取消任务" ||
-        !state.bgTasks.has(nextId)
-      ) {
+      // Only delete the card on EXPLICIT user cancellation; unexpected browser/network AbortError
+      // (e.g. iOS suspending a tab when switching apps) must keep the card with one-click retry!
+      if (task.cancelled || !state.bgTasks.has(nextId)) {
         if (state.bgTasks.has(nextId)) {
           removeBgTask(nextId);
           showToast("已取消后台下载");
@@ -1143,8 +1194,12 @@ async function pumpBgQueue() {
             </div>
           </div>
         `;
-        task.bodyEl.querySelector(".bg-task-err").textContent = err?.message || "后台下载失败";
-        task.bodyEl.querySelector(".js-bg-retry").addEventListener("click", () => retryBgTask(nextId));
+        const errMsg =
+          err?.name === "AbortError"
+            ? "下载被系统或网络中断，请点击下方「重试」"
+            : err?.message || "后台下载失败";
+        task.bodyEl.querySelector(".bg-task-err").textContent = errMsg;
+        task.bodyEl.querySelector(".js-bg-retry").addEventListener("click", () => restartBgTask(nextId));
         const resniffBtn = task.bodyEl.querySelector(".js-bg-resniff");
         if (resniffBtn && task.sourcePageUrl) {
           resniffBtn.addEventListener("click", () => {
@@ -1153,7 +1208,7 @@ async function pumpBgQueue() {
             runSniff(task.sourcePageUrl);
           });
         }
-        showToast(err?.message || "后台下载失败", 3800);
+        showToast(errMsg, 3800);
       }
     } finally {
       state.bgActiveTaskId = null;
@@ -1178,6 +1233,7 @@ async function runMp3ExtractInTask(task) {
       isVideo: false,
       readyFile: mp3File,
       onSaved: () => markBgTaskSaved(task),
+      onRedownload: () => restartBgTask(task.id),
       onRelease: () => releaseBgTaskMemory(task),
     });
     showToast(`后台 MP3 已就绪：${job.filename}，点上方绿色按钮保存`, 4000);
@@ -1188,6 +1244,7 @@ async function runMp3ExtractInTask(task) {
       sizeBytes: job.size,
       externalUrl,
       isVideo: false,
+      onRedownload: () => restartBgTask(task.id),
     });
     showToast(`MP3 提取完成 (${formatBytes(job.size)})，已开始下载到「文件」`);
   }
@@ -1195,13 +1252,13 @@ async function runMp3ExtractInTask(task) {
 
 async function handleExtractMp3(item, btn, progressBox) {
   const origHtml = btn.innerHTML;
-  enqueueBgDownloadTask({
+  const res = enqueueBgDownloadTask({
     item,
     mode: "mp3",
     modeLabel: "提 MP3",
     runner: runMp3ExtractInTask,
   });
-  flashBtnQueued(btn, origHtml);
+  if (res.queued) flashBtnQueued(btn, origHtml);
 }
 
 function formatSpeed(bytesPerSec) {
@@ -1882,11 +1939,27 @@ async function downloadHlsDirectInBrowser(
   return file;
 }
 
+let shareInFlight = false;
+
 async function shareFilesToPhotos(files) {
   if (!navigator.canShare || !navigator.canShare({ files })) {
     throw new Error("UNSUPPORTED_SHARE");
   }
-  await navigator.share({ files });
+  if (shareInFlight) {
+    const err = new Error("SHARE_BUSY");
+    err.name = "ShareBusyError";
+    throw err;
+  }
+  // Wrap each File freshly per invocation to avoid iOS WebKit silently failing on repeated shares of the same File instance.
+  const freshFiles = files.map(
+    (f) => new File([f], f.name, { type: f.type, lastModified: f.lastModified || Date.now() })
+  );
+  shareInFlight = true;
+  try {
+    await navigator.share({ files: freshFiles });
+  } finally {
+    shareInFlight = false;
+  }
 }
 
 async function runPhotosDownloadInTask(task) {
@@ -1945,6 +2018,7 @@ async function runPhotosDownloadInTask(task) {
     readyFile: file,
     lazySign: true,
     onSaved: () => markBgTaskSaved(task),
+    onRedownload: () => restartBgTask(task.id),
     onRelease: () => releaseBgTaskMemory(task),
   });
 
@@ -1954,7 +2028,7 @@ async function runPhotosDownloadInTask(task) {
     showToast("请在系统面板点击「存储视频 / 存储图像」");
   } catch (err) {
     if (err.name === "AbortError") return;
-    if (err.name === "NotAllowedError") {
+    if (err.name === "NotAllowedError" || err.name === "ShareBusyError") {
       showToast(`后台已就绪：${filename}，轻点上方绿色按钮即可存相册`, 4500);
       return;
     }
@@ -1977,13 +2051,13 @@ async function handleSaveToPhotos(item, btn, progressBox = null) {
   // so the user can immediately sniff new links without losing progress or ready files.
   if (item.kind !== "image" && progressBox) {
     const origHtml = btn.innerHTML;
-    enqueueBgDownloadTask({
+    const res = enqueueBgDownloadTask({
       item,
       mode: "photos",
       modeLabel: "存相册",
       runner: runPhotosDownloadInTask,
     });
-    flashBtnQueued(btn, origHtml);
+    if (res.queued) flashBtnQueued(btn, origHtml);
     return;
   }
 
@@ -2139,6 +2213,7 @@ function renderDownloadGuideBox(
     readyFile = null,
     lazySign = false,
     onSaved = null,
+    onRedownload = null,
     onRelease = null,
   }
 ) {
@@ -2168,14 +2243,30 @@ function renderDownloadGuideBox(
     saveBtn.className = "btn btn-success btn-sm";
     saveBtn.textContent = isVideo ? "保存到「文件」/ 相册" : "保存到「文件」";
     saveBtn.addEventListener("click", async () => {
+      const origText = saveBtn.textContent;
+      saveBtn.disabled = true;
+      saveBtn.textContent = "调起中...";
       try {
         await shareFilesToPhotos([readyFile]);
         onSaved?.();
         showToast("已打开系统保存面板，可点「存储到“文件”」或「存储视频」");
       } catch (err) {
-        if (err.name !== "AbortError") {
-          showToast("当前环境不支持系统保存面板，请点右侧链接下载", 3200);
+        if (err.name === "AbortError") {
+          showToast("已取消本次保存面板，可随时再次点击保存或点「重新下载」", 3000);
+        } else if (err.name === "ShareBusyError") {
+          showToast("系统保存面板正在打开中，请稍候...", 2000);
+        } else if (err.message === "UNSUPPORTED_SHARE") {
+          const blobUrl = URL.createObjectURL(readyFile);
+          triggerNativeDownload(blobUrl, filename || readyFile.name);
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+          onSaved?.();
+          showToast("当前环境不支持系统分享，已直接保存到浏览器「下载」", 3200);
+        } else {
+          showToast("系统保存面板暂不可用，请点「在 Safari 打开并下载」或「重新下载」", 3500);
         }
+      } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = origText;
       }
     });
     actions.appendChild(saveBtn);
@@ -2188,6 +2279,15 @@ function renderDownloadGuideBox(
       releaseBtn.addEventListener("click", () => onRelease());
       actions.appendChild(releaseBtn);
     }
+  }
+
+  if (onRedownload) {
+    const redlBtn = document.createElement("button");
+    redlBtn.type = "button";
+    redlBtn.className = "btn btn-glass btn-sm js-bg-redownload";
+    redlBtn.textContent = "重新下载";
+    redlBtn.addEventListener("click", () => onRedownload());
+    actions.appendChild(redlBtn);
   }
 
   let absUrl = new URL(externalUrl, location.origin).href;
@@ -2289,14 +2389,15 @@ async function runFileDownloadInTask(task) {
           readyFile: directFile,
           lazySign: true,
           onSaved: () => markBgTaskSaved(task),
+          onRedownload: () => restartBgTask(task.id),
           onRelease: () => releaseBgTaskMemory(task),
         });
         try {
-          await navigator.share({ files: [directFile] });
+          await shareFilesToPhotos([directFile]);
           markBgTaskSaved(task);
           showToast("请在系统面板选「存储到“文件”」或「存储视频」", 3500);
         } catch (err) {
-          if (err.name === "NotAllowedError") {
+          if (err.name === "NotAllowedError" || err.name === "ShareBusyError") {
             showToast(`后台直连已就绪：${directFile.name}，点上方绿色按钮保存`, 4500);
           } else if (err.name !== "AbortError") {
             showToast("请点上方绿色按钮完成保存", 3200);
@@ -2314,6 +2415,7 @@ async function runFileDownloadInTask(task) {
           externalUrl: dlUrl,
           isVideo: true,
           lazySign: true,
+          onRedownload: () => restartBgTask(task.id),
         });
         showToast(`直连封装完成（0云端流量）：${directFile.name}`, 3500);
       }
@@ -2338,7 +2440,13 @@ async function runFileDownloadInTask(task) {
 
   // On iOS, skip redundant JS RAM buffering for server-side "存到文件" and hand off directly to Safari download.
   if (isIOSDevice()) {
-    renderDownloadGuideBox(progressBox, { filename, sizeBytes, externalUrl, isVideo });
+    renderDownloadGuideBox(progressBox, {
+      filename,
+      sizeBytes,
+      externalUrl,
+      isVideo,
+      onRedownload: () => restartBgTask(task.id),
+    });
     if (!isIOSStandalonePWA()) {
       triggerNativeDownload(externalUrl, filename);
       showToast(`已拉起 Safari 原生下载 ${filename}（可在 ↓ 下载项查看）`, 4000);
@@ -2349,7 +2457,13 @@ async function runFileDownloadInTask(task) {
   }
 
   if (sizeBytes > INLINE_FILE_PROGRESS_LIMIT_BYTES) {
-    renderDownloadGuideBox(progressBox, { filename, sizeBytes, externalUrl, isVideo });
+    renderDownloadGuideBox(progressBox, {
+      filename,
+      sizeBytes,
+      externalUrl,
+      isVideo,
+      onRedownload: () => restartBgTask(task.id),
+    });
     triggerNativeDownload(dlUrl, filename);
     showToast(`已开始下载 ${filename}，请在浏览器下载项查看`, 3500);
     return;
@@ -2367,6 +2481,7 @@ async function runFileDownloadInTask(task) {
       sizeBytes: file.size,
       externalUrl,
       isVideo,
+      onRedownload: () => restartBgTask(task.id),
     });
     showToast(`下载完成：${filename}`, 3500);
   } catch (err) {
@@ -2377,6 +2492,7 @@ async function runFileDownloadInTask(task) {
         sizeBytes: err.actualSize || sizeBytes,
         externalUrl,
         isVideo,
+        onRedownload: () => restartBgTask(task.id),
       });
       triggerNativeDownload(dlUrl, filename);
       return;
@@ -2387,13 +2503,13 @@ async function runFileDownloadInTask(task) {
 
 async function handleSaveToFile(item, btn, progressBox = null) {
   const origHtml = btn.innerHTML;
-  enqueueBgDownloadTask({
+  const res = enqueueBgDownloadTask({
     item,
     mode: "file",
     modeLabel: "存文件",
     runner: runFileDownloadInTask,
   });
-  flashBtnQueued(btn, origHtml);
+  if (res.queued) flashBtnQueued(btn, origHtml);
 }
 
 function renderAudios(audios) {
