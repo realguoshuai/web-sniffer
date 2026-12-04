@@ -920,6 +920,135 @@ body {
   justify-content: center;
 }
 
+/* Global Background Download Queue */
+.bg-tasks-panel {
+  margin-bottom: 14px;
+  padding: 13px 15px;
+}
+
+.bg-tasks-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bg-tasks-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.bg-tasks-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent, #3b82f6);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+  flex-shrink: 0;
+}
+
+.bg-tasks-panel.has-active .bg-tasks-dot {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.28);
+  animation: bg-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes bg-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.85); }
+}
+
+.bg-tasks-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.bg-tasks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 11px;
+}
+
+.bg-task-item {
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.bg-task-item.done {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.bg-task-item.error {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.bg-task-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.bg-task-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bg-task-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bg-task-remove {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.bg-task-remove:hover {
+  color: var(--text);
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.bg-task-body {
+  margin-bottom: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.bg-task-body .job-progress-head {
+  margin-bottom: 6px;
+}
+
+.bg-task-err {
+  font-size: 12px;
+  color: #ef4444;
+  line-height: 1.45;
+}
+
 .video-actions {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

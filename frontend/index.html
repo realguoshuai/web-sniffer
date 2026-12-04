@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/static/style.css?v=20261204g" />
+  <link rel="stylesheet" href="/static/style.css?v=20261204h" />
 </head>
 <body>
   <!-- Ambient Aurora Backdrop -->
@@ -127,6 +127,21 @@
             spellcheck="false"
           ></textarea>
         </div>
+      </section>
+
+      <!-- Global Background Downloads Panel (persists across new sniffs) -->
+      <section id="bg-tasks-panel" class="glass-card bg-tasks-panel hidden" aria-live="polite">
+        <div class="bg-tasks-head">
+          <div class="bg-tasks-title-wrap">
+            <span class="bg-tasks-dot" aria-hidden="true"></span>
+            <strong id="bg-tasks-summary">后台下载</strong>
+          </div>
+          <div class="bg-tasks-controls">
+            <button id="bg-tasks-clear-btn" class="text-btn" type="button">清空已完成</button>
+            <button id="bg-tasks-toggle-btn" class="text-btn" type="button">收起</button>
+          </div>
+        </div>
+        <div id="bg-tasks-list" class="bg-tasks-list"></div>
       </section>
 
       <!-- Sonar Pulse Loading State -->
@@ -304,6 +319,6 @@
   <!-- Floating Capsule Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261204g"></script>
+  <script type="module" src="/static/app.js?v=20261204h"></script>
 </body>
 </html>
