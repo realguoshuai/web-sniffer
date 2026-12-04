@@ -5,7 +5,7 @@ import {
   parseMediaPlaylistClient,
   importAes128Key,
   decryptAes128Cbc,
-} from "./ts_to_mp4.js?v=20261204e";
+} from "./ts_to_mp4.js?v=20261204g";
 
 const HISTORY_KEY = "saveflow_history_v1";
 const THEME_KEY = "saveflow_theme_v1";
@@ -18,8 +18,9 @@ const RANGE_CONCURRENCY = 6;
 const RANGE_CHUNK_BYTES = 6 * 1024 * 1024;
 const RANGE_MIN_PARALLEL_BYTES = 8 * 1024 * 1024;
 const RANGE_CHUNK_RETRIES = 2;
-const CLIENT_HLS_CONCURRENCY = 8;
-const CLIENT_HLS_WINDOW = 14;
+const CLIENT_HLS_CONCURRENCY = 12;
+const CLIENT_HLS_WINDOW = 24;
+const CLIENT_SEG_STALL_TIMEOUT_MS = 10_000;
 
 const SVG = {
   check: `<svg class="svg-ico-xs" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>`,
@@ -1079,13 +1080,43 @@ async function fetchUrlAsFile(url, filename, fallbackMime, onProgress, progressB
   });
 }
 
-async function fetchCorsBytes(url, signal, retries = 2) {
+async function fetchCorsBytes(
+  url,
+  signal,
+  retries = 2,
+  { stallTimeoutMs = CLIENT_SEG_STALL_TIMEOUT_MS, onDelta = null } = {}
+) {
   for (let attempt = 0; attempt <= retries; attempt++) {
+    const attemptCtrl = new AbortController();
+    let timedOut = false;
+    let timerId = null;
+    let attemptBytes = 0;
+
+    const resetStallTimer = () => {
+      if (timerId !== null) clearTimeout(timerId);
+      if (stallTimeoutMs > 0) {
+        timerId = setTimeout(() => {
+          timedOut = true;
+          attemptCtrl.abort();
+        }, stallTimeoutMs);
+      }
+    };
+    const onParentAbort = () => attemptCtrl.abort();
+    if (signal) {
+      if (signal.aborted) {
+        const ab = new Error("Aborted");
+        ab.name = "AbortError";
+        throw ab;
+      }
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+
     try {
+      resetStallTimer();
       const res = await fetch(url, {
         mode: "cors",
         credentials: "omit",
-        signal,
+        signal: attemptCtrl.signal,
       });
       if (!res.ok) {
         if ((res.status === 429 || res.status >= 500) && attempt < retries) {
@@ -1093,15 +1124,52 @@ async function fetchCorsBytes(url, signal, retries = 2) {
         }
         throw new UnsupportedClientRemuxError(`CORS_HTTP_${res.status}`);
       }
-      return new Uint8Array(await res.arrayBuffer());
+
+      if (!onDelta || !res.body) {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (onDelta && buf.byteLength) onDelta(buf.byteLength);
+        return buf;
+      }
+
+      const reader = res.body.getReader();
+      const subChunks = [];
+      while (true) {
+        resetStallTimer();
+        const { done, value } = await reader.read();
+        if (done) break;
+        subChunks.push(value);
+        attemptBytes += value.byteLength;
+        onDelta(value.byteLength);
+      }
+      if (subChunks.length === 1) return subChunks[0];
+      const merged = new Uint8Array(attemptBytes);
+      let off = 0;
+      for (const sc of subChunks) {
+        merged.set(sc, off);
+        off += sc.byteLength;
+      }
+      return merged;
     } catch (err) {
-      if (err.name === "AbortError" || err instanceof UnsupportedClientRemuxError) {
+      if (onDelta && attemptBytes > 0) {
+        onDelta(-attemptBytes);
+      }
+      if (signal && signal.aborted) {
+        const ab = new Error("Aborted");
+        ab.name = "AbortError";
+        throw ab;
+      }
+      if (err instanceof UnsupportedClientRemuxError) {
         throw err;
       }
       if (attempt >= retries) {
-        throw new UnsupportedClientRemuxError(`CORS_FETCH_FAILED: ${err.message || err}`);
+        throw new UnsupportedClientRemuxError(
+          timedOut ? "CORS_STALL_TIMEOUT" : `CORS_FETCH_FAILED: ${err.message || err}`
+        );
       }
       await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+    } finally {
+      if (timerId !== null) clearTimeout(timerId);
+      if (signal) signal.removeEventListener("abort", onParentAbort);
     }
   }
   throw new UnsupportedClientRemuxError("CORS_FETCH_EXHAUSTED");
@@ -1163,8 +1231,8 @@ async function downloadHlsDirectInBrowser(
     keyMap.set(kUrl, await importAes128Key(rawKey));
   }
 
-  // 3. 8-way concurrent sliding-window pull directly from CDN + incremental demux (releases raw .ts immediately).
-  const remuxer = new TsToMp4Remuxer();
+  // 3. 12-way concurrent sliding-window pull directly from CDN + incremental demux into 8 MB Blobs.
+  const remuxer = new TsToMp4Remuxer({ useBlobChunks: true });
   const total = segments.length;
   const speedMeter = createSpeedMeter();
   let nextFetchIdx = 0;
@@ -1248,14 +1316,23 @@ async function downloadHlsDirectInBrowser(
 
       let bytes;
       try {
-        bytes = await fetchCorsBytes(segments[idx].url, controller.signal, 2);
+        bytes = await fetchCorsBytes(segments[idx].url, controller.signal, 2, {
+          stallTimeoutMs: CLIENT_SEG_STALL_TIMEOUT_MS,
+          onDelta: (delta) => {
+            loadedBytes = Math.max(0, loadedBytes + delta);
+            const now = performance.now();
+            if (now - lastPaint >= 150) {
+              lastPaint = now;
+              paintStatus(false);
+            }
+          },
+        });
       } catch (err) {
         if (!fatalErr) fatalErr = err;
         controller.abort();
         wakeWindowWaiters();
         throw err;
       }
-      loadedBytes += bytes.byteLength;
       doneCount++;
 
       // Early size guard after 3 segments (~4 MB) so >150 MB videos don't waste 150 MB before bailing out.
@@ -1281,16 +1358,21 @@ async function downloadHlsDirectInBrowser(
 
       readyBufs.set(idx, bytes);
       const now = performance.now();
-      if (doneCount === total || now - lastPaint >= 120) {
+      if (doneCount === total || now - lastPaint >= 150) {
         lastPaint = now;
         paintStatus(false);
       }
-      await drainReadyInOrder();
+      // Decouple demux from worker loop so worker immediately starts the next CDN fetch.
+      void drainReadyInOrder();
     }
   });
 
   try {
     await Promise.all(workers);
+    // Wait for any in-flight demux pass to finish and drain remaining ordered segments.
+    while (commitRunning) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     await drainReadyInOrder();
   } catch (err) {
     readyBufs.clear();

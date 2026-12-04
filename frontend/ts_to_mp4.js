@@ -316,9 +316,12 @@ function findTsSyncOffset(data) {
   return -1;
 }
 
+const BLOB_COMPACT_BYTES = 8 * 1024 * 1024;
+
 // --- Standard ISO BMFF (+faststart) Remuxer ---
 export class TsToMp4Remuxer {
-  constructor() {
+  constructor({ useBlobChunks = false } = {}) {
+    this.useBlobChunks = Boolean(useBlobChunks && typeof Blob !== "undefined");
     this.pmtPid = -1;
     this.videoPid = -1;
     this.audioPid = -1;
@@ -330,10 +333,18 @@ export class TsToMp4Remuxer {
     this.videoWidth = 1280;
     this.videoHeight = 720;
 
-    // Video samples: { data: Uint8Array, dts: number, pts: number, isKey: boolean }
+    // Lightweight per-sample metadata only; actual bytes are compacted into 8 MB Blobs when enabled.
+    // Video metadata: { size: number, dts: number, pts: number, isKey: boolean }
     this.videoSamples = [];
-    // Audio samples: { data: Uint8Array, dts90k: number }
+    // Audio metadata: { size: number, dts90k: number }
     this.audioSamples = [];
+    this._videoChunks = [];
+    this._videoPending = [];
+    this._videoPendingBytes = 0;
+    this._audioChunks = [];
+    this._audioPending = [];
+    this._audioPendingBytes = 0;
+
     this.audioConfig = null; // { objectType, freqIdx, sampleRate, channels }
     this.audioLeftover = null;
 
@@ -448,12 +459,20 @@ export class TsToMp4Remuxer {
       pts = dts;
     }
 
+    const sampleBytes = concatU8(avccParts);
     this.videoSamples.push({
-      data: concatU8(avccParts),
+      size: sampleBytes.byteLength,
       dts,
       pts,
       isKey,
     });
+    this._videoPending.push(sampleBytes);
+    this._videoPendingBytes += sampleBytes.byteLength;
+    if (this.useBlobChunks && this._videoPendingBytes >= BLOB_COMPACT_BYTES) {
+      this._videoChunks.push(new Blob(this._videoPending));
+      this._videoPending = [];
+      this._videoPendingBytes = 0;
+    }
   }
 
   _handleAudioPes(parsed) {
@@ -506,7 +525,14 @@ export class TsToMp4Remuxer {
         baseDts !== null
           ? baseDts + frameIdx * frameDur90k
           : this.audioSamples.length * frameDur90k;
-      this.audioSamples.push({ data: rawFrame, dts90k });
+      this.audioSamples.push({ size: rawFrame.byteLength, dts90k });
+      this._audioPending.push(rawFrame);
+      this._audioPendingBytes += rawFrame.byteLength;
+      if (this.useBlobChunks && this._audioPendingBytes >= BLOB_COMPACT_BYTES) {
+        this._audioChunks.push(new Blob(this._audioPending));
+        this._audioPending = [];
+        this._audioPendingBytes = 0;
+      }
       off += frameLen;
       frameIdx++;
     }
@@ -736,7 +762,7 @@ export class TsToMp4Remuxer {
     writeU32(buf, 0, 0); // variable sample size
     writeU32(buf, 4, samples.length);
     for (let i = 0; i < samples.length; i++) {
-      writeU32(buf, 8 + i * 4, samples[i].data.byteLength);
+      writeU32(buf, 8 + i * 4, samples[i].size);
     }
     return fullBox("stsz", 0, 0, buf);
   }
@@ -905,7 +931,7 @@ export class TsToMp4Remuxer {
     let videoBytesTotal = 0;
     for (let i = 0; i < vSamples.length; i++) {
       videoDuration90k += Math.max(1, Math.round(videoDeltas[i]));
-      videoBytesTotal += vSamples[i].data.byteLength;
+      videoBytesTotal += vSamples[i].size;
     }
 
     const hasAudio = Boolean(this.audioConfig && this.audioSamples.length > 0);
@@ -915,7 +941,7 @@ export class TsToMp4Remuxer {
     if (hasAudio) {
       audioDeltas = new Array(this.audioSamples.length).fill(1024);
       audioDurationUnits = this.audioSamples.length * 1024;
-      for (const s of this.audioSamples) audioBytesTotal += s.data.byteLength;
+      for (const s of this.audioSamples) audioBytesTotal += s.size;
     }
 
     const videoMs = Math.round((videoDuration90k / 90000) * 1000);
@@ -960,14 +986,34 @@ export class TsToMp4Remuxer {
     writeStr4(mdatHeader, 4, "mdat");
 
     const parts = [ftyp, moov, mdatHeader];
-    for (const s of vSamples) parts.push(s.data);
+    for (const b of this._videoChunks) parts.push(b);
+    if (this._videoPending.length > 0) {
+      if (this.useBlobChunks) {
+        parts.push(new Blob(this._videoPending));
+      } else {
+        for (const u of this._videoPending) parts.push(u);
+      }
+    }
     if (hasAudio) {
-      for (const s of this.audioSamples) parts.push(s.data);
+      for (const b of this._audioChunks) parts.push(b);
+      if (this._audioPending.length > 0) {
+        if (this.useBlobChunks) {
+          parts.push(new Blob(this._audioPending));
+        } else {
+          for (const u of this._audioPending) parts.push(u);
+        }
+      }
     }
 
     // Release internal references to minimize peak memory.
     this.videoSamples = [];
     this.audioSamples = [];
+    this._videoChunks = [];
+    this._videoPending = [];
+    this._videoPendingBytes = 0;
+    this._audioChunks = [];
+    this._audioPending = [];
+    this._audioPendingBytes = 0;
     this._pesBuffers.clear();
     return parts;
   }
