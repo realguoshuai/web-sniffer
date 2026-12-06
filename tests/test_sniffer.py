@@ -1959,6 +1959,226 @@ def test_sniff_returns_more_than_10_videos_and_probes_all_direct_ok(tmp_path: Pa
         httpd.server_close()
 
 
+def test_douyin_filters_probe_clip_pairs_dash_audio_and_muxes_mp4(tmp_path: Path) -> None:
+    import http.server
+    import shutil
+    import socketserver
+    import subprocess
+    import threading
+    import time
+
+    from backend.sniffer import MediaItem, _classify_response
+
+    # 1. Douyin's 1-second HEVC probe clip must be ignored.
+    probe_url = "https://lf-douyin-pc-web.douyinstatic.com/obj/douyin-pc-web/uuu_265.mp4"
+    assert _classify_response(probe_url, "video/mp4") is None
+
+    # 2. Douyin DASH audio track (even with video/mp4 Content-Type) must classify as audio, not video.
+    audio_track_url = (
+        "https://v26-web.douyinvod.com/abc/123/video/tos/cn/tos-cn-vd-0026/a1/"
+        "media-audio-und-mp4a/?l=20261206155033ABC&mime_type=video_mp4"
+    )
+    video_track_url = (
+        "https://v26-web.douyinvod.com/def/123/video/tos/cn/tos-cn-vd-0026/v1/"
+        "media-video-avc1/?l=20261206155033ABC&mime_type=video_mp4"
+    )
+    assert _classify_response(audio_track_url, "video/mp4") == ("audio", False)
+    assert _classify_response(video_track_url, "video/mp4") == ("video", False)
+
+    # 3. DASH pairing & Douyin blocked-page warning helper.
+    from backend.sniffer import _build_douyin_warning, _pair_dash_tracks
+
+    raw_videos = [
+        (
+            {
+                "kind": "video",
+                "url": video_track_url,
+                "mime": "video/mp4",
+                "ext": "mp4",
+                "is_hls": False,
+                "size": 10_000_000,
+                "width": None,
+                "height": None,
+                "duration": None,
+                "poster": None,
+                "source": "network",
+                "direct_ok": True,
+            },
+            {"Referer": "https://www.douyin.com/"},
+        )
+    ]
+    raw_audios = [
+        (
+            {
+                "kind": "audio",
+                "url": audio_track_url,
+                "mime": "audio/mp4",
+                "ext": "m4a",
+                "is_hls": False,
+                "size": 1_500_000,
+                "width": None,
+                "height": None,
+                "duration": None,
+                "poster": None,
+                "source": "network",
+                "direct_ok": False,
+            },
+            {"Referer": "https://www.douyin.com/"},
+        )
+    ]
+    _pair_dash_tracks(raw_videos, raw_audios)
+    paired_meta = raw_videos[0][0]
+    assert paired_meta.get("audio_url") == audio_track_url
+    assert paired_meta.get("size") == 11_500_000
+    assert paired_meta.get("direct_ok") is False
+    assert "音画合成" in (paired_meta.get("label") or "")
+
+    warn_desktop = _build_douyin_warning("https://www.douyin.com/video/123", mobile_mode=False)
+    assert warn_desktop and "Cookie" in warn_desktop
+    warn_mobile = _build_douyin_warning("https://www.iesdouyin.com/share/video/123/", mobile_mode=True)
+    assert warn_mobile and "模拟手机页面" in warn_mobile
+
+    # 4. E2E dash_mux job + extract_mp3 from paired audio_url via local HTTP server.
+    ffmpeg_bin = None
+    for cand in (
+        Path(r"D:\Apps\save-flow\app\_internal\bin\ffmpeg.exe"),
+        Path(shutil.which("ffmpeg") or ""),
+    ):
+        if cand.is_file():
+            ffmpeg_bin = str(cand)
+            break
+    if not ffmpeg_bin:
+        try:
+            import imageio_ffmpeg
+
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            pytest.skip("No executable ffmpeg available for DASH mux test")
+
+    src_dir = tmp_path / "dash_src"
+    src_dir.mkdir()
+    v_file = src_dir / "video_only.mp4"
+    a_file = src_dir / "audio_only.m4a"
+    r_v = subprocess.run(
+        [
+            ffmpeg_bin, "-y",
+            "-f", "lavfi", "-i", "color=c=green:s=160x120:d=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(v_file),
+        ],
+        capture_output=True,
+    )
+    assert r_v.returncode == 0, r_v.stderr.decode("utf-8", "ignore")[-300:]
+    r_a = subprocess.run(
+        [
+            ffmpeg_bin, "-y",
+            "-f", "lavfi", "-i", "sine=f=440:d=2",
+            "-c:a", "aac", "-vn", str(a_file),
+        ],
+        capture_output=True,
+    )
+    assert r_a.returncode == 0, r_a.stderr.decode("utf-8", "ignore")[-300:]
+
+    class _DashHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if "/media-video-avc1/" in self.path:
+                data = v_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if "/media-audio-und-mp4a/" in self.path:
+                data = a_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    class _ReusableServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+
+    httpd = _ReusableServer(("127.0.0.1", 0), _DashHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        work_temp = tmp_path / "app_temp"
+        work_temp.mkdir()
+        cfg = Settings(
+            access_pin="",
+            temp_dir=work_temp,
+            allow_private_urls=True,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        app = create_app(cfg)
+        item = MediaItem(
+            id="douyin_dash_test_01",
+            kind="video",
+            url=f"http://127.0.0.1:{port}/media-video-avc1/?l=TEST1",
+            audio_url=f"http://127.0.0.1:{port}/media-audio-und-mp4a/?l=TEST1",
+            mime="video/mp4",
+            ext="mp4",
+            size=v_file.stat().st_size + a_file.stat().st_size,
+            source="network",
+            filename="douyin_demo.mp4",
+            label="音画合成 MP4",
+        )
+        assert item.to_dict()["requires_job"] is True
+        app.state.store.register(item, {"Referer": "https://www.douyin.com/"})
+
+        with TestClient(app) as client:
+            job_resp = client.post(
+                "/api/jobs", json={"media_id": item.id, "kind": "dash_mux"}
+            )
+            assert job_resp.status_code == 200, job_resp.text
+            job_id = job_resp.json()["id"]
+
+            muxed_bytes = b""
+            for _ in range(60):
+                r = client.get(f"/api/jobs/{job_id}/file?download=1")
+                if r.status_code == 200:
+                    muxed_bytes = r.content
+                    break
+                time.sleep(0.15)
+            assert len(muxed_bytes) > v_file.stat().st_size
+            assert b"ftyp" in muxed_bytes[:64]
+            assert not (work_temp / f"dash_job_{job_id}").exists()
+
+            # Verify output MP4 actually has both Video and Audio tracks via ffmpeg -i.
+            muxed_path = tmp_path / "verified_mux.mp4"
+            muxed_path.write_bytes(muxed_bytes)
+            probe = subprocess.run([ffmpeg_bin, "-i", str(muxed_path)], capture_output=True)
+            probe_txt = probe.stderr.decode("utf-8", "ignore")
+            assert "Video:" in probe_txt and "Audio:" in probe_txt, probe_txt
+
+            # Verify extract_mp3 on paired DASH video extracts audio from audio_url (not silent video track).
+            mp3_resp = client.post(
+                "/api/jobs", json={"media_id": item.id, "kind": "extract_mp3"}
+            )
+            assert mp3_resp.status_code == 200
+            mp3_id = mp3_resp.json()["id"]
+            mp3_bytes = b""
+            for _ in range(60):
+                r = client.get(f"/api/jobs/{mp3_id}/file?download=1")
+                if r.status_code == 200:
+                    mp3_bytes = r.content
+                    break
+                time.sleep(0.15)
+            assert len(mp3_bytes) > 2000
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 
 
 

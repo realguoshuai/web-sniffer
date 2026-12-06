@@ -50,7 +50,7 @@ class ScreenshotRequest(BaseModel):
 
 class JobCreateRequest(BaseModel):
     media_id: str = Field(..., min_length=4, max_length=64)
-    kind: str = Field(..., pattern="^(hls_mp4|ytdlp_mp4|extract_mp3)$")
+    kind: str = Field(..., pattern="^(hls_mp4|ytdlp_mp4|dash_mux|extract_mp3)$")
 
 
 class NovelInspectRequest(BaseModel):

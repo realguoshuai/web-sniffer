@@ -638,6 +638,7 @@ function runMediaJob(item, kind, progressHost) {
 function getJobKindForVideo(video) {
   if (video.source === "ytdlp" && video.requires_job) return "ytdlp_mp4";
   if (video.is_hls) return "hls_mp4";
+  if (video.requires_job) return "dash_mux";
   return null;
 }
 

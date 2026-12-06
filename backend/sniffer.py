@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from playwright.async_api import Browser, Playwright, Response, Route, async_playwright
@@ -119,6 +119,13 @@ IGNORED_TRACKING_PATH_RE = re.compile(
     r"(?:/(?:beacon|collect|telemetry|analytics|pixel|ping|metrics|track|event|log)(?:/|$|\.)|/bfs/fawkes/config/)",
     re.IGNORECASE,
 )
+IGNORED_MEDIA_PROBE_RE = re.compile(
+    r"(?:douyinstatic\.com/.*/uuu_\w+\.mp4|/obj/douyin-pc-web/uuu_\w+\.mp4)",
+    re.IGNORECASE,
+)
+DASH_AUDIO_PATH_RE = re.compile(r"/media-audio-[^/]+(?:/|$)", re.IGNORECASE)
+DASH_VIDEO_PATH_RE = re.compile(r"/media-video-[^/]+(?:/|$)", re.IGNORECASE)
+DOUYIN_HOST_RE = re.compile(r"(?:^|\.)(?:douyin|iesdouyin)\.com$", re.IGNORECASE)
 ANTIBOT_TITLE_HINTS = (
     "just a moment",
     "请稍候",
@@ -157,6 +164,7 @@ class MediaItem:
     filename: str = ""
     label: str | None = None
     ytdlp_format: str | None = None
+    audio_url: str | None = None
     page_url: str | None = None
     local_path: str | None = None
     direct_ok: bool = False
@@ -169,7 +177,7 @@ class MediaItem:
             "mime": self.mime,
             "ext": self.ext,
             "is_hls": self.is_hls,
-            "requires_job": bool(self.is_hls or self.ytdlp_format),
+            "requires_job": bool(self.is_hls or self.ytdlp_format or self.audio_url),
             "direct_ok": self.direct_ok,
             "size": self.size,
             "size_estimated": self.size_estimated,
@@ -263,6 +271,8 @@ def _extract_cd_filename(content_disposition: str) -> str | None:
 def _guess_extension(url: str, mime: str, kind: str, is_hls: bool) -> str:
     if is_hls:
         return "mp4"
+    if kind == "audio" and DASH_AUDIO_PATH_RE.search(urlparse(url).path):
+        return "m4a"
     path_ext = Path(urlparse(url).path).suffix.lower().lstrip(".")
     if kind == "video" and f".{path_ext}" in VIDEO_EXTENSIONS:
         return path_ext
@@ -354,8 +364,13 @@ def _classify_response(
         return None
     if IGNORED_SEO_TXT_RE.search(path_lower):
         return None
+    if IGNORED_MEDIA_PROBE_RE.search(url):
+        return None
     if IGNORED_TRACKING_PATH_RE.search(path_lower) and "attachment" not in content_disposition.lower():
         return None
+
+    if DASH_AUDIO_PATH_RE.search(path_lower):
+        return ("audio", False)
 
     if any(t in mime for t in HLS_CONTENT_TYPES) or path_lower.endswith(".m3u8"):
         return ("video", True)
@@ -384,6 +399,72 @@ def _classify_response(
         return ("image", False)
 
     return None
+
+
+def _extract_dash_group_key(url: str) -> str:
+    """Extract session/request correlation token (`l=...`) from Douyin DASH URLs when present."""
+    qs = parse_qs(urlparse(url).query)
+    vals = qs.get("l")
+    return vals[0].strip() if vals and vals[0] else ""
+
+
+def _pair_dash_tracks(
+    raw_videos: list[tuple[dict[str, Any], dict[str, str]]],
+    raw_audios: list[tuple[dict[str, Any], dict[str, str]]],
+) -> None:
+    """
+    Pair split DASH video-only tracks (`/media-video-*`) with matching DASH audio-only tracks
+    (`/media-audio-*`) so the backend can losslessly mux them into a complete MP4 with sound.
+    """
+    dash_audios = [
+        (meta, headers)
+        for meta, headers in raw_audios
+        if DASH_AUDIO_PATH_RE.search(urlparse(meta["url"]).path)
+    ]
+    if not dash_audios:
+        return
+
+    by_group: dict[str, list[dict[str, Any]]] = {}
+    for a_meta, _ in dash_audios:
+        gkey = _extract_dash_group_key(a_meta["url"])
+        if gkey:
+            by_group.setdefault(gkey, []).append(a_meta)
+
+    largest_audio = max(dash_audios, key=lambda pair: pair[0].get("size") or 0)[0]
+
+    for v_meta, _ in raw_videos:
+        if v_meta.get("is_hls") or v_meta.get("audio_url"):
+            continue
+        if not DASH_VIDEO_PATH_RE.search(urlparse(v_meta["url"]).path):
+            continue
+        gkey = _extract_dash_group_key(v_meta["url"])
+        candidates = by_group.get(gkey) if gkey else None
+        matched_audio = (
+            max(candidates, key=lambda m: m.get("size") or 0)
+            if candidates
+            else largest_audio
+        )
+        v_meta["audio_url"] = matched_audio["url"]
+        v_meta["direct_ok"] = False
+        if not v_meta.get("label"):
+            v_meta["label"] = "音画合成 MP4"
+        if v_meta.get("size") and matched_audio.get("size"):
+            v_meta["size"] = int(v_meta["size"]) + int(matched_audio["size"])
+
+
+def _build_douyin_warning(page_url: str, *, mobile_mode: bool) -> str | None:
+    host = (urlparse(page_url).hostname or "").lower()
+    if not DOUYIN_HOST_RE.search(host):
+        return None
+    if mobile_mode:
+        return (
+            "抖音分享页在「模拟手机页面」下不返回视频流，请取消勾选「模拟手机页面」后重试；"
+            "若云端仍受风控拦截，请在「高级：自定义 Cookie」填入浏览器已访问抖音的 Cookie，或使用本机桌面版 SaveFlow。"
+        )
+    return (
+        "抖音网页端触发了风控验证或海外机房受限，未返回正片视频流。"
+        "请在「高级：自定义 Cookie」填入浏览器已访问抖音的 Cookie 后重试，或直接使用本机 Windows 桌面版 SaveFlow。"
+    )
 
 
 def _parse_hls_metadata(text: str) -> tuple[int | None, int | None, float | None, int | None]:
@@ -909,6 +990,8 @@ class SnifferEngine:
                 return
             host = (urlparse(abs_u).hostname or "").lower()
             if host in PLACEHOLDER_HOSTS or host.endswith(".example.com"):
+                return
+            if IGNORED_MEDIA_PROBE_RE.search(abs_u):
                 return
             seen_v.add(abs_u)
             video_urls.append(abs_u)
@@ -1743,6 +1826,8 @@ class SnifferEngine:
                         host = (urlparse(raw_url).hostname or "").lower()
                         if host in PLACEHOLDER_HOSTS or host.endswith(".example.com"):
                             continue
+                        if IGNORED_MEDIA_PROBE_RE.search(raw_url):
+                            continue
                         is_hls = ".m3u8" in urlparse(raw_url).path.lower()
                         ext = _guess_extension(raw_url, "", "video", is_hls)
                         captured[raw_url] = (
@@ -1843,6 +1928,9 @@ class SnifferEngine:
         if not custom_cookie:
             await self._probe_direct_ok(raw_videos + raw_audios + raw_files, ua=ua)
 
+        # Pair split DASH video-only + audio-only tracks (e.g. Douyin PC web) for lossless muxing.
+        _pair_dash_tracks(raw_videos, raw_audios)
+
         raw_videos.sort(
             key=lambda pair: (
                 1 if pair[0]["source"] == "network" else 0,
@@ -1887,6 +1975,8 @@ class SnifferEngine:
                 filename=_build_filename(
                     page_title, "video", meta["ext"], idx, preferred_name=meta.get("preferred_name")
                 ),
+                label=meta.get("label"),
+                audio_url=meta.get("audio_url"),
                 direct_ok=bool(meta.get("direct_ok", False)),
             )
             self._store.register(item, headers)
@@ -1946,6 +2036,13 @@ class SnifferEngine:
             )
             self._store.register(item, headers)
             files.append(item)
+
+        if not videos:
+            douyin_warn = _build_douyin_warning(final_url, mobile_mode=mobile_mode) or _build_douyin_warning(
+                url, mobile_mode=mobile_mode
+            )
+            if douyin_warn and douyin_warn not in warnings:
+                warnings.append(douyin_warn)
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return SniffResult(

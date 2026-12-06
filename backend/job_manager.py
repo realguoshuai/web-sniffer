@@ -10,12 +10,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import urljoin
 
+import httpx
 import yt_dlp
 
 from backend.config import Settings
 from backend.media_service import (
     HLS_CONCURRENCY,
+    MAX_REDIRECTS,
+    STREAM_CHUNK_SIZE,
     _format_ffmpeg_headers,
     download_hls_to_local_dir,
 )
@@ -31,7 +35,7 @@ from backend.sniffer import StoredMedia
 
 logger = logging.getLogger(__name__)
 
-VALID_JOB_KINDS = {"hls_mp4", "ytdlp_mp4", "extract_mp3", "novel_txt", "novel_epub"}
+VALID_JOB_KINDS = {"hls_mp4", "ytdlp_mp4", "dash_mux", "extract_mp3", "novel_txt", "novel_epub"}
 
 
 def _resolve_ytdlp_ffmpeg_location(ffmpeg_bin: str) -> str | None:
@@ -328,6 +332,8 @@ class JobManager:
                 await self._run_ytdlp_job(job, stored)
             elif job.kind == "hls_mp4":
                 await self._run_ffmpeg_hls(job, stored)
+            elif job.kind == "dash_mux":
+                await self._run_dash_mux(job, stored)
             elif job.kind == "extract_mp3":
                 await self._run_ffmpeg_mp3(job, stored)
         except (asyncio.CancelledError, _JobCancelled):
@@ -539,9 +545,148 @@ class JobManager:
         finally:
             shutil.rmtree(seg_dir, ignore_errors=True)
 
-    async def _run_ffmpeg_mp3(self, job: JobState, stored: StoredMedia) -> None:
+    async def _run_dash_mux(self, job: JobState, stored: StoredMedia) -> None:
+        audio_url = stored.item.audio_url
+        if not audio_url:
+            raise RuntimeError("当前视频未关联独立音轨，无需音画合并")
+
         await validate_public_url(
             stored.item.url, allow_private=self._settings.allow_private_urls
+        )
+        await validate_public_url(
+            audio_url, allow_private=self._settings.allow_private_urls
+        )
+
+        target_path = self._settings.temp_dir / f"{job.id}.mp4"
+        tmp_path = self._settings.temp_dir / f"{job.id}.tmp.mp4"
+        work_dir = self._settings.temp_dir / f"dash_job_{job.id}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        video_track_path = work_dir / "video.mp4"
+        audio_track_path = work_dir / "audio.m4a"
+
+        headers = dict(stored.headers)
+        allow_private = self._settings.allow_private_urls
+        downloaded_bytes = 0
+        total_expected = 0
+        started_at = time.monotonic()
+        last_report = 0.0
+
+        async def _stream_track(client: httpx.AsyncClient, src_url: str, dst: Path) -> None:
+            nonlocal downloaded_bytes, total_expected, last_report
+            current_url = src_url
+            for _ in range(MAX_REDIRECTS + 1):
+                if job.cancelled:
+                    raise _JobCancelled()
+                await validate_public_url(current_url, allow_private=allow_private)
+                async with client.stream("GET", current_url, headers=headers) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            raise RuntimeError("音视频轨道重定向无效")
+                        current_url = urljoin(current_url, loc)
+                        continue
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"轨道拉取失败 (HTTP {resp.status_code})，链接可能已过期请重新嗅探")
+                    cl = int(resp.headers.get("content-length") or 0)
+                    if cl > 0:
+                        total_expected += cl
+                    with dst.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes(STREAM_CHUNK_SIZE):
+                            if job.cancelled:
+                                raise _JobCancelled()
+                            fh.write(chunk)
+                            downloaded_bytes += len(chunk)
+                            now = time.monotonic()
+                            if now - last_report >= 0.35:
+                                last_report = now
+                                elapsed = max(0.05, now - started_at)
+                                speed_str = f" · {_format_mb(int(downloaded_bytes / elapsed))}/s"
+                                if total_expected > 0:
+                                    pct = min(88, max(1, int((downloaded_bytes / total_expected) * 88)))
+                                    job.progress = pct
+                                    job.message = f"并行拉取音视频轨 {pct}% · {_format_mb(downloaded_bytes)}{speed_str}"
+                                else:
+                                    job.progress = None
+                                    job.message = f"并行拉取音视频轨 · {_format_mb(downloaded_bytes)}{speed_str}"
+                                self._notify(job)
+                    return
+            raise RuntimeError("音视频轨道重定向次数过多")
+
+        try:
+            job.progress = 1
+            job.message = "正在并行拉取音视频轨..."
+            self._notify(job)
+
+            timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
+            async with httpx.AsyncClient(
+                timeout=timeout, follow_redirects=False, verify=False
+            ) as client:
+                await asyncio.gather(
+                    _stream_track(client, stored.item.url, video_track_path),
+                    _stream_track(client, audio_url, audio_track_path),
+                )
+
+            if job.cancelled:
+                raise _JobCancelled()
+
+            job.progress = 90
+            job.message = "拉取完成，正在本地无损合成 MP4..."
+            self._notify(job)
+
+            attempts: list[tuple[str, list[str]]] = [
+                (
+                    "无损合成 MP4",
+                    ["-c", "copy", "-movflags", "+faststart"],
+                ),
+                (
+                    "兼容合成 MP4",
+                    [
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                    ],
+                ),
+            ]
+            last_err = ""
+            for label, codec_args in attempts:
+                tmp_path.unlink(missing_ok=True)
+                cmd = [
+                    self._settings.ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-nostats",
+                    "-progress", "pipe:1",
+                    "-y",
+                    "-i", str(video_track_path),
+                    "-i", str(audio_track_path),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    *codec_args,
+                    str(tmp_path),
+                ]
+                rc, stderr = await self._run_ffmpeg_with_progress(
+                    job, cmd, stored.item.duration, label
+                )
+                if rc == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                    tmp_path.replace(target_path)
+                    job.output_path = target_path
+                    job.size = target_path.stat().st_size
+                    stored.item.size = job.size
+                    job.progress = 100
+                    job.status = "done"
+                    job.message = f"音画合成完成 ({_format_mb(job.size)})"
+                    self._notify(job)
+                    return
+                last_err = stderr
+
+            tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(f"音画合成失败：{last_err[-180:] or '未知错误'}")
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    async def _run_ffmpeg_mp3(self, job: JobState, stored: StoredMedia) -> None:
+        source_url = stored.item.audio_url or stored.item.url
+        await validate_public_url(
+            source_url, allow_private=self._settings.allow_private_urls
         )
         target_path = self._settings.temp_dir / f"{job.id}.mp3"
         tmp_path = self._settings.temp_dir / f"{job.id}.tmp.mp3"
@@ -562,7 +707,7 @@ class JobManager:
         if header_arg:
             cmd.extend(["-headers", header_arg])
         cmd.extend([
-            "-i", stored.item.url,
+            "-i", source_url,
             "-t", str(self._settings.max_hls_duration_seconds),
             "-vn",
             "-c:a", "libmp3lame",
