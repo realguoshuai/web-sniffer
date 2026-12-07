@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import secrets
 import tempfile
@@ -7,15 +9,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+def _derive_default_session_secret(access_pin: str) -> str:
+    env_secret = os.getenv("SESSION_SECRET", "").strip()
+    if env_secret:
+        return env_secret
+    if access_pin:
+        return hmac.new(
+            b"saveflow:session-secret:v1",
+            access_pin.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+    return secrets.token_hex(32)
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str = field(default_factory=lambda: os.getenv("HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(os.getenv("PORT", "7860")))
     access_pin: str = field(default_factory=lambda: os.getenv("ACCESS_PIN", "").strip())
-    session_secret: str = field(
-        default_factory=lambda: os.getenv("SESSION_SECRET", "").strip()
-        or secrets.token_hex(32)
-    )
+    session_secret: str = field(default="")
     temp_dir: Path = field(
         default_factory=lambda: Path(
             os.getenv("TEMP_DIR", str(Path(tempfile.gettempdir()) / "web-sniffer"))
@@ -25,7 +37,10 @@ class Settings:
         default_factory=lambda: int(os.getenv("SNIFF_TIMEOUT_MS", "25000"))
     )
     max_concurrent_sniffs: int = field(
-        default_factory=lambda: int(os.getenv("MAX_CONCURRENT_SNIFFS", "2"))
+        default_factory=lambda: max(1, int(os.getenv("MAX_CONCURRENT_SNIFFS", "2")))
+    )
+    max_concurrent_jobs: int = field(
+        default_factory=lambda: max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "2")))
     )
     media_ttl_seconds: int = field(
         default_factory=lambda: int(os.getenv("MEDIA_TTL_SECONDS", "1800"))
@@ -41,6 +56,12 @@ class Settings:
         default_factory=lambda: os.getenv("ALLOW_PRIVATE_URLS", "").lower()
         in {"1", "true", "yes"}
     )
+
+    def __post_init__(self) -> None:
+        if not self.session_secret:
+            object.__setattr__(
+                self, "session_secret", _derive_default_session_secret(self.access_pin)
+            )
 
 
 def get_settings() -> Settings:

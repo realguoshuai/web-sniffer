@@ -1,16 +1,96 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import yt_dlp
 
 logger = logging.getLogger(__name__)
 
 _DEDICATED_EXTRACTORS: list[Any] | None = None
+_TWO_LEVEL_TLDS = {"co.jp", "co.uk", "com.cn", "net.cn", "org.cn", "com.hk", "com.tw"}
+
+
+def _cookie_root_domain(url: str) -> str:
+    host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    if host == "localhost" or re.fullmatch(r"[\d.]+", host) or ":" in host:
+        return host
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return f".{host}"
+    last_two = ".".join(parts[-2:])
+    if last_two in _TWO_LEVEL_TLDS and len(parts) >= 3:
+        return "." + ".".join(parts[-3:])
+    return f".{last_two}"
+
+
+def apply_cookie_header_to_ydl(
+    ydl: Any, url: str, cookie_header: str | None
+) -> None:
+    """Populate `ydl.cookiejar` from a raw `Cookie:` header string so extractors checking CookieJar recognize login."""
+    raw = (cookie_header or "").strip()
+    if not raw or not hasattr(ydl, "cookiejar"):
+        return
+    domain = _cookie_root_domain(url)
+    if not domain:
+        return
+    domain_initial_dot = domain.startswith(".")
+    for segment in raw.split(";"):
+        part = segment.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name:
+            continue
+        cookie = http.cookiejar.Cookie(
+            version=0,
+            name=name,
+            value=value,
+            port=None,
+            port_specified=False,
+            domain=domain,
+            domain_specified=True,
+            domain_initial_dot=domain_initial_dot,
+            path="/",
+            path_specified=True,
+            secure=False,
+            expires=None,
+            discard=True,
+            comment=None,
+            comment_url=None,
+            rest={},
+            rfc2109=False,
+        )
+        ydl.cookiejar.set_cookie(cookie)
+
+
+def translate_ytdlp_warnings(raw_warnings: list[str]) -> list[str]:
+    """Convert key yt-dlp extractor warnings (preview-only / login / supporter-only) into clear Chinese notices."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for msg in raw_warnings:
+        low = msg.lower()
+        translated: str | None = None
+        if any(k in low for k in ("supporter-only", "preview", "试看", "充电", "members-only", "member-only")):
+            translated = (
+                "该视频为付费/充电/会员专属内容，当前仅提取到试看片段；"
+                "若您已登录并拥有正片权限，可粘贴账号 Cookie 后重新嗅探"
+            )
+        elif any(k in low for k in ("login", "sign in", "cookies", "logged in", "1080p")):
+            translated = "该平台部分高画质或完整流需要登录态，可粘贴账号 Cookie 后重新嗅探"
+        if translated and translated not in seen:
+            seen.add(translated)
+            out.append(translated)
+    return out
 
 
 def _get_dedicated_extractors() -> list[Any]:
@@ -62,26 +142,34 @@ class YtDlpResult:
     videos: list[YtDlpExtractedItem] = field(default_factory=list)
     audios: list[YtDlpExtractedItem] = field(default_factory=list)
     images: list[YtDlpExtractedItem] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
-class _SilentLogger:
+class _WarningCaptureLogger:
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
     def debug(self, msg: str) -> None:
         return
 
     def warning(self, msg: str) -> None:
-        return
+        if msg:
+            self.warnings.append(str(msg))
 
     def error(self, msg: str) -> None:
         return
 
 
-def _extract_sync(url: str, custom_cookie: str | None = None) -> dict[str, Any] | None:
+def _extract_sync(
+    url: str, custom_cookie: str | None = None
+) -> tuple[dict[str, Any] | None, list[str]]:
     if not has_dedicated_extractor(url):
-        return None
+        return None, []
+    cap_logger = _WarningCaptureLogger()
     opts: dict[str, Any] = {
         "quiet": True,
-        "no_warnings": True,
-        "logger": _SilentLogger(),
+        "no_warnings": False,
+        "logger": cap_logger,
         "skip_download": True,
         "noplaylist": True,
         "socket_timeout": 8,
@@ -94,21 +182,23 @@ def _extract_sync(url: str, custom_cookie: str | None = None) -> dict[str, Any] 
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
+            if custom_cookie:
+                apply_cookie_header_to_ydl(ydl, url, custom_cookie)
             info = ydl.extract_info(url, download=False)
             if not info or not isinstance(info, dict):
-                return None
+                return None, []
             # Handle single-entry playlist wrappers cleanly.
             if info.get("_type") == "playlist" and info.get("entries"):
                 entries = [e for e in info["entries"] if isinstance(e, dict)]
                 if not entries:
-                    return None
+                    return None, []
                 info = entries[0]
-            return info
+            return info, translate_ytdlp_warnings(cap_logger.warnings)
     except yt_dlp.utils.DownloadError:
-        return None
+        return None, []
     except Exception as exc:
         logger.debug("yt-dlp probe skipped for %s: %s", url, exc)
-        return None
+        return None, []
 
 
 def _pick_size(fmt: dict[str, Any]) -> int | None:
@@ -127,7 +217,9 @@ def _estimate_size_from_tbr(
     return est if est > 0 else None
 
 
-def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | None:
+def _build_presets(
+    info: dict[str, Any], original_url: str, *, warnings: list[str] | None = None
+) -> YtDlpResult | None:
     extractor = str(info.get("extractor_key") or info.get("extractor") or "").strip()
     if not extractor or extractor.lower() == "generic":
         return None
@@ -291,6 +383,7 @@ def _build_presets(info: dict[str, Any], original_url: str) -> YtDlpResult | Non
         videos=videos,
         audios=audios,
         images=images,
+        warnings=list(warnings or []),
     )
 
 
@@ -298,7 +391,7 @@ async def probe_with_ytdlp(
     url: str, *, custom_cookie: str | None = None, timeout_seconds: float = 10.0
 ) -> YtDlpResult | None:
     try:
-        info = await asyncio.wait_for(
+        info, warnings = await asyncio.wait_for(
             asyncio.to_thread(_extract_sync, url, custom_cookie),
             timeout=timeout_seconds,
         )
@@ -306,4 +399,4 @@ async def probe_with_ytdlp(
         return None
     if not info:
         return None
-    return _build_presets(info, url)
+    return _build_presets(info, url, warnings=warnings)

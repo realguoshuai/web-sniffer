@@ -2179,6 +2179,540 @@ def test_douyin_filters_probe_clip_pairs_dash_audio_and_muxes_mp4(tmp_path: Path
         httpd.server_close()
 
 
+def test_session_secret_derived_stably_from_access_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SESSION_SECRET", raising=False)
+    monkeypatch.delenv("ACCESS_PIN", raising=False)
+    s1 = Settings(access_pin="pin-alpha")
+    s2 = Settings(access_pin="pin-alpha")
+    s3 = Settings(access_pin="pin-beta")
+    assert s1.session_secret == s2.session_secret
+    assert s1.session_secret != s3.session_secret
+    assert s1.max_concurrent_jobs == 2
+
+
+def test_ytdlp_cookiejar_injection_and_preview_warning() -> None:
+    import yt_dlp
+    from backend.ytdlp_engine import (
+        _build_presets,
+        apply_cookie_header_to_ydl,
+        translate_ytdlp_warnings,
+    )
+
+    with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        apply_cookie_header_to_ydl(
+            ydl,
+            "https://www.bilibili.com/video/BV1KkB2YLEXh",
+            "SESSDATA=tok_999; bili_jct=csrf_111",
+        )
+        bili_cookies = {
+            c.name: c.value
+            for c in ydl.cookiejar
+            if "bilibili.com" in c.domain
+        }
+        assert bili_cookies.get("SESSDATA") == "tok_999"
+        assert bili_cookies.get("bili_jct") == "csrf_111"
+
+    warnings = translate_ytdlp_warnings(
+        ["This is a supporter-only video, only the preview will be extracted: 充电专属"]
+    )
+    assert warnings and any("试看" in w for w in warnings)
+
+    res = _build_presets(
+        {
+            "extractor_key": "BiliBili",
+            "title": "试看测试",
+            "webpage_url": "https://www.bilibili.com/video/BV1test",
+            "duration": 1505,
+            "formats": [
+                {
+                    "format_id": "32",
+                    "url": "https://cdn.example.com/preview.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "height": 480,
+                    "tbr": 500,
+                }
+            ],
+        },
+        "https://www.bilibili.com/video/BV1test",
+        warnings=warnings,
+    )
+    assert res is not None
+    assert res.warnings == warnings
+
+
+def test_job_manager_force_redownload_concurrency_and_ffmpeg_stall_timeout(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import sys
+
+    from backend.job_manager import JobManager, JobState
+    from backend.sniffer import MediaItem, StoredMedia
+
+    async def _run() -> None:
+        cfg = Settings(
+            access_pin="",
+            temp_dir=tmp_path,
+            allow_private_urls=True,
+            max_concurrent_jobs=1,
+        )
+        jm = JobManager(cfg)
+
+        # 1. force=True bypasses completed job cache and starts a new job.
+        item = MediaItem(
+            id="media_force_1",
+            kind="video",
+            url="https://example.com/v.m3u8",
+            mime="video/mp4",
+            ext="mp4",
+            is_hls=True,
+            filename="clip.mp4",
+        )
+        stored = StoredMedia(item=item, headers={})
+        old_file = tmp_path / "old_job.mp4"
+        old_file.write_bytes(b"OLD_DATA")
+        old_job = JobState(
+            id="old_job",
+            media_id=item.id,
+            kind="hls_mp4",
+            filename="clip.mp4",
+            mime="video/mp4",
+            status="done",
+            progress=100,
+            output_path=old_file,
+        )
+        jm._jobs[old_job.id] = old_job
+
+        reused = jm.create_job(stored, "hls_mp4")
+        assert reused.id == "old_job"
+
+        active_now = 0
+        max_active = 0
+
+        async def _fake_run(self_jm, job: JobState, _stored: StoredMedia) -> None:
+            nonlocal active_now, max_active
+            async with self_jm._job_semaphore:
+                active_now += 1
+                max_active = max(max_active, active_now)
+                await asyncio.sleep(0.15)
+                out = tmp_path / f"{job.id}.mp4"
+                out.write_bytes(b"NEW_DATA")
+                job.output_path = out
+                job.size = 8
+                job.status = "done"
+                active_now -= 1
+
+        jm._run_job = lambda j, s: _fake_run(jm, j, s)  # type: ignore[method-assign]
+
+        forced = jm.create_job(stored, "hls_mp4", force=True)
+        assert forced.id != "old_job"
+
+        item2 = MediaItem(
+            id="media_force_2",
+            kind="video",
+            url="https://example.com/v2.m3u8",
+            mime="video/mp4",
+            ext="mp4",
+            is_hls=True,
+            filename="clip2.mp4",
+        )
+        job2 = jm.create_job(StoredMedia(item=item2, headers={}), "hls_mp4")
+        assert forced.task is not None and job2.task is not None
+        await asyncio.gather(forced.task, job2.task)
+        assert max_active == 1
+
+        # 2. _run_ffmpeg_with_progress aborts a stalled subprocess when stdout produces no output.
+        stall_job = JobState(
+            id="stall_job",
+            media_id="m_stall",
+            kind="hls_mp4",
+            filename="stall.mp4",
+            mime="video/mp4",
+        )
+        with pytest.raises(RuntimeError, match="超时"):
+            await jm._run_ffmpeg_with_progress(
+                stall_job,
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                duration=10.0,
+                phase_label="测试转码",
+                read_timeout=0.4,
+            )
+
+    asyncio.run(_run())
+
+
+def test_cleanup_temp_files_removes_stale_dirs_and_prunes_hls_locks(tmp_path: Path) -> None:
+    import asyncio
+    import os
+    import time
+
+    from backend.media_service import MediaService
+
+    cfg = Settings(access_pin="", temp_dir=tmp_path, allow_private_urls=True)
+    svc = MediaService(cfg)
+
+    stale_file = tmp_path / "stale.mp4"
+    stale_file.write_bytes(b"123")
+    stale_hls_dir = tmp_path / "hls_job_old123"
+    stale_hls_dir.mkdir()
+    (stale_hls_dir / "seg_00000.ts").write_bytes(b"abc")
+    stale_dash_dir = tmp_path / "dash_job_old456"
+    stale_dash_dir.mkdir()
+    (stale_dash_dir / "video.mp4").write_bytes(b"def")
+
+    fresh_dir = tmp_path / "hls_job_fresh789"
+    fresh_dir.mkdir()
+    (fresh_dir / "seg_00000.ts").write_bytes(b"xyz")
+
+    old_ts = time.time() - 3600
+    for p in (stale_file, stale_hls_dir, stale_dash_dir):
+        os.utime(p, (old_ts, old_ts))
+
+    svc._hls_locks["stale_media_id"] = asyncio.Lock()
+    removed = svc.cleanup_temp_files(max_age_seconds=60)
+    assert removed >= 3
+    assert not stale_file.exists()
+    assert not stale_hls_dir.exists()
+    assert not stale_dash_dir.exists()
+    assert fresh_dir.exists()
+    assert "stale_media_id" not in svc._hls_locks
+
+
+def test_force_browser_sniff_ytdlp_warnings_and_force_job_api(tmp_path: Path) -> None:
+    from backend.job_manager import JobState
+    from backend.sniffer import SnifferEngine, MediaStore
+    from backend.ytdlp_engine import YtDlpExtractedItem, YtDlpResult
+
+    class _DynamicVideoHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/hybrid":
+                body = (
+                    "<!doctype html><html><head><title>混合页</title></head><body>"
+                    '<video src="/promo.mp4" controls></video>'
+                    "<script>fetch('/real_js_video.mp4');</script>"
+                    "</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path in {"/promo.mp4", "/real_js_video.mp4"}:
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(FAKE_MP4)))
+                self.end_headers()
+                self.wfile.write(FAKE_MP4)
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _DynamicVideoHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = Settings(access_pin="", temp_dir=tmp_path, allow_private_urls=True)
+        # 1. Verify _register_ytdlp_result propagates warnings.
+        eng = SnifferEngine(cfg, MediaStore())
+        yt_res = YtDlpResult(
+            extractor="BiliBili",
+            title="充电试看",
+            page_url="https://www.bilibili.com/video/BV1test",
+            videos=[
+                YtDlpExtractedItem(
+                    kind="video",
+                    url="https://cdn.example.com/p.mp4",
+                    page_url="https://www.bilibili.com/video/BV1test",
+                    mime="video/mp4",
+                    ext="mp4",
+                    label="480p · BiliBili",
+                )
+            ],
+            warnings=["该视频为付费/充电/会员专属内容，当前仅提取到试看片段"],
+        )
+        reg = eng._register_ytdlp_result(yt_res, ua="UA", custom_cookie=None, started=0.0)
+        assert reg.warnings == yt_res.warnings
+
+        # 2. Verify /api/sniff force_browser=True bypasses static fast-path and catches JS video.
+        app = create_app(cfg)
+        with TestClient(app) as client:
+            r_fast = client.post("/api/sniff", json={"url": f"http://127.0.0.1:{port}/hybrid"})
+            assert r_fast.status_code == 200
+            fast_urls = [v["url"] for v in r_fast.json()["videos"]]
+            assert any(u.endswith("/promo.mp4") for u in fast_urls)
+            assert all(not u.endswith("/real_js_video.mp4") for u in fast_urls)
+
+            r_deep = client.post(
+                "/api/sniff",
+                json={"url": f"http://127.0.0.1:{port}/hybrid", "force_browser": True},
+            )
+            assert r_deep.status_code == 200
+            deep_urls = [v["url"] for v in r_deep.json()["videos"]]
+            assert any(u.endswith("/real_js_video.mp4") for u in deep_urls), deep_urls
+
+            # 3. Verify /api/jobs honors force=True instead of returning cached job id.
+            vid_id = r_fast.json()["videos"][0]["id"]
+            old_out = tmp_path / "cached_job.mp3"
+            old_out.write_bytes(FAKE_MP3)
+            app.state.job_manager._jobs["cached_job"] = JobState(
+                id="cached_job",
+                media_id=vid_id,
+                kind="extract_mp3",
+                filename="x.mp3",
+                mime="audio/mpeg",
+                status="done",
+                progress=100,
+                output_path=old_out,
+            )
+            j_cached = client.post("/api/jobs", json={"media_id": vid_id, "kind": "extract_mp3"})
+            assert j_cached.status_code == 200
+            assert j_cached.json()["id"] == "cached_job"
+
+            j_forced = client.post(
+                "/api/jobs", json={"media_id": vid_id, "kind": "extract_mp3", "force": True}
+            )
+            assert j_forced.status_code == 200
+            assert j_forced.json()["id"] != "cached_job"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_frontend_static_label_deep_sniff_magnet_xss_force_redownload_and_novel_sse_reconnect(
+    tmp_path: Path,
+) -> None:
+    import json
+    import socket
+    import threading
+    import time
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    cfg = Settings(access_pin="", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(40):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 412, "height": 892})
+
+            sniff_requests: list[dict] = []
+            job_requests: list[dict] = []
+            novel_sse_hits = {"n": 0}
+
+            evil_magnet = (
+                'magnet:?xt=urn:btih:1234567890ABCDEF1234567890ABCDEF12345678'
+                '&dn=" onmouseover="window.__xss=1'
+            )
+
+            def handle_sniff(route):
+                body = json.loads(route.request.post_data or "{}")
+                sniff_requests.append(body)
+                payload = {
+                    "page_url": "https://example.com/post/1",
+                    "page_title": "静态测试页",
+                    "elapsed_ms": 150,
+                    "warnings": [],
+                    "videos": [
+                        {
+                            "id": "vid_static_1",
+                            "kind": "video",
+                            "url": "https://cdn.example.com/clip.mp4",
+                            "mime": "video/mp4",
+                            "ext": "mp4",
+                            "is_hls": False,
+                            "requires_job": False,
+                            "direct_ok": False,
+                            "size": 1024,
+                            "size_estimated": False,
+                            "source": "static",
+                            "filename": "clip.mp4",
+                        }
+                    ],
+                    "audios": [],
+                    "images": [],
+                    "files": [
+                        {
+                            "id": "mag_1",
+                            "kind": "file",
+                            "url": evil_magnet,
+                            "mime": "text/plain",
+                            "ext": "magnet",
+                            "source": "magnet",
+                            "filename": "Demo",
+                            "label": "磁力链接",
+                            "direct_ok": True,
+                        }
+                    ],
+                }
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+            def handle_jobs(route):
+                body = json.loads(route.request.post_data or "{}")
+                job_requests.append(body)
+                jid = f"job_{len(job_requests)}"
+                snap = {
+                    "id": jid,
+                    "media_id": body["media_id"],
+                    "kind": body["kind"],
+                    "status": "done",
+                    "progress": 100,
+                    "message": "完成",
+                    "filename": "clip.mp3",
+                    "mime": "audio/mpeg",
+                    "size": 512,
+                    "error": None,
+                    "download_url": f"/api/jobs/{jid}/file",
+                }
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(snap))
+
+            def handle_novel_inspect(route):
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "novel_id": "nov_sess_1",
+                            "title": "测试小说",
+                            "page_url": "https://example.com/book",
+                            "mode": "single",
+                            "chapter_count": 1,
+                            "max_chapters": 500,
+                            "chapters": [{"index": 1, "title": "第1章", "url": "https://example.com/c1"}],
+                            "preview_text": "正文预览",
+                        }
+                    ),
+                )
+
+            def handle_novel_jobs(route):
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "id": "nov_job_1",
+                            "media_id": "novel_1",
+                            "kind": "novel_txt",
+                            "status": "running",
+                            "progress": 5,
+                            "message": "抓取中...",
+                            "filename": "book.txt",
+                            "mime": "text/plain; charset=utf-8",
+                            "size": None,
+                            "error": None,
+                            "download_url": None,
+                        }
+                    ),
+                )
+
+            def handle_novel_sse(route):
+                novel_sse_hits["n"] += 1
+                if novel_sse_hits["n"] == 1:
+                    route.abort("failed")
+                    return
+                snap = {
+                    "id": "nov_job_1",
+                    "status": "done",
+                    "progress": 100,
+                    "message": "打包完成",
+                    "filename": "book.txt",
+                    "mime": "text/plain; charset=utf-8",
+                    "size": 128,
+                    "download_url": "/api/jobs/nov_job_1/file",
+                }
+                route.fulfill(
+                    status=200,
+                    content_type="text/event-stream",
+                    body=f"data: {json.dumps(snap)}\n\n",
+                )
+
+            page.route("**/api/sniff", handle_sniff)
+            page.route("**/api/jobs", handle_jobs)
+            page.route("**/api/novel/inspect", handle_novel_inspect)
+            page.route("**/api/novel/jobs", handle_novel_jobs)
+            page.route("**/api/jobs/nov_job_1/events", handle_novel_sse)
+            page.route(
+                "**/api/jobs/*/file**",
+                lambda r: r.fulfill(
+                    status=200, content_type="application/octet-stream", body=b"X" * 128
+                ),
+            )
+            page.route(
+                "**/api/download-token**",
+                lambda r: r.fulfill(status=200, content_type="application/json", body='{"token":"tok"}'),
+            )
+
+            page.goto(f"http://127.0.0.1:{port}/")
+            page.fill("#url-input", "https://example.com/post/1")
+            page.click("#sniff-btn")
+            page.wait_for_selector(".media-card")
+
+            # 1. Static source label must be Chinese "极速静态", not raw "static".
+            tags_text = page.locator("#videos-list .media-tags").inner_text()
+            assert "极速静态" in tags_text and "static" not in tags_text, tags_text
+
+            # 2. Deep-sniff button must be visible and send force_browser=True.
+            deep_btn = page.locator("#deep-sniff-btn")
+            assert deep_btn.is_visible(), "#deep-sniff-btn must be visible after static sniff"
+            deep_btn.click()
+            page.wait_for_timeout(200)
+            assert any(req.get("force_browser") is True for req in sniff_requests), sniff_requests
+
+            # 3. Magnet link must not inject onmouseover attribute via raw template interpolation.
+            page.click(".tab-btn[data-tab='files']")
+            mag_link = page.locator("#files-list a.js-file-magnet")
+            assert mag_link.count() == 1
+            assert mag_link.get_attribute("onmouseover") is None
+            assert (mag_link.get_attribute("href") or "").startswith("magnet:")
+
+            # 4. Clicking "重新下载" on a backend job must send force=True to POST /api/jobs.
+            page.click(".tab-btn[data-tab='videos']")
+            page.click(".js-mp3")
+            page.wait_for_selector("#bg-tasks-list .js-bg-redownload")
+            page.click("#bg-tasks-list .js-bg-redownload")
+            page.wait_for_timeout(300)
+            assert len(job_requests) >= 2 and job_requests[-1].get("force") is True, job_requests
+
+            # 5. Novel SSE export must survive a transient first-connect failure via auto-reconnect.
+            page.click("#novel-btn")
+            page.wait_for_selector("#novel-export-txt-btn")
+            page.click("#novel-export-txt-btn")
+            page.wait_for_timeout(1600)
+            assert novel_sse_hits["n"] >= 2, f"Novel SSE did not reconnect: hits={novel_sse_hits['n']}"
+            assert "准备就绪" in page.locator("#novel-progress-box").inner_text()
+
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
+
+
+
 
 
 

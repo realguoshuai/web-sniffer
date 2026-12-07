@@ -32,6 +32,7 @@ from backend.novel_engine import (
 )
 from backend.security import validate_public_url
 from backend.sniffer import StoredMedia
+from backend.ytdlp_engine import apply_cookie_header_to_ydl
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,7 @@ class JobManager:
         self._settings = settings
         self._jobs: dict[str, JobState] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._job_semaphore = asyncio.Semaphore(max(1, settings.max_concurrent_jobs))
 
     def _prune(self) -> None:
         cutoff = time.time() - self._settings.media_ttl_seconds
@@ -142,7 +144,7 @@ class JobManager:
         if self._loop and self._loop.is_running():
             self._loop.call_soon_threadsafe(self._notify, job)
 
-    def create_job(self, stored: StoredMedia, kind: str) -> JobState:
+    def create_job(self, stored: StoredMedia, kind: str, *, force: bool = False) -> JobState:
         self._prune()
         if kind not in VALID_JOB_KINDS:
             raise ValueError(f"不支持的任务类型: {kind}")
@@ -156,16 +158,19 @@ class JobManager:
             filename = f"{base_stem}.mp4"
             mime = "video/mp4"
 
-        # Reuse already completed job for same (media_id, kind) if file still exists.
-        for existing in self._jobs.values():
+        # Reuse already completed job for same (media_id, kind) unless caller forced a fresh download.
+        for existing_id, existing in list(self._jobs.items()):
             if (
                 existing.media_id == stored.item.id
                 and existing.kind == kind
                 and existing.status == "done"
-                and existing.output_path
-                and existing.output_path.exists()
             ):
-                return existing
+                if force:
+                    if existing.output_path:
+                        existing.output_path.unlink(missing_ok=True)
+                    self._jobs.pop(existing_id, None)
+                elif existing.output_path and existing.output_path.exists():
+                    return existing
 
         job = JobState(
             id=secrets.token_urlsafe(10),
@@ -326,16 +331,22 @@ class JobManager:
 
     async def _run_job(self, job: JobState, stored: StoredMedia) -> None:
         try:
-            if job.kind == "ytdlp_mp4" or (
-                job.kind == "extract_mp3" and stored.item.ytdlp_format
-            ):
-                await self._run_ytdlp_job(job, stored)
-            elif job.kind == "hls_mp4":
-                await self._run_ffmpeg_hls(job, stored)
-            elif job.kind == "dash_mux":
-                await self._run_dash_mux(job, stored)
-            elif job.kind == "extract_mp3":
-                await self._run_ffmpeg_mp3(job, stored)
+            if self._job_semaphore.locked():
+                job.message = "云端队列等待中，前序任务完成后自动开始..."
+                self._notify(job)
+            async with self._job_semaphore:
+                if job.cancelled:
+                    raise _JobCancelled()
+                if job.kind == "ytdlp_mp4" or (
+                    job.kind == "extract_mp3" and stored.item.ytdlp_format
+                ):
+                    await self._run_ytdlp_job(job, stored)
+                elif job.kind == "hls_mp4":
+                    await self._run_ffmpeg_hls(job, stored)
+                elif job.kind == "dash_mux":
+                    await self._run_dash_mux(job, stored)
+                elif job.kind == "extract_mp3":
+                    await self._run_ffmpeg_mp3(job, stored)
         except (asyncio.CancelledError, _JobCancelled):
             job.status = "cancelled"
             job.message = "已取消任务"
@@ -357,6 +368,9 @@ class JobManager:
         cmd: list[str],
         duration: float | None,
         phase_label: str,
+        *,
+        read_timeout: float = 60.0,
+        total_timeout: float = 900.0,
     ) -> tuple[int, str]:
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -372,14 +386,43 @@ class JobManager:
         out_time_sec = 0.0
         total_size = 0
         last_push = 0.0
+        deadline = time.monotonic() + total_timeout
+
+        async def _kill_proc() -> None:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+            if stderr_task and not stderr_task.done():
+                stderr_task.cancel()
+                try:
+                    await stderr_task
+                except BaseException:
+                    pass
 
         try:
             assert proc.stdout is not None
             while True:
                 if job.cancelled:
-                    proc.kill()
+                    await _kill_proc()
                     raise _JobCancelled()
-                line_bytes = await proc.stdout.readline()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    await _kill_proc()
+                    raise RuntimeError(f"{phase_label}超时（任务总耗时超过上限）")
+                step_timeout = min(read_timeout, remaining)
+                try:
+                    line_bytes = await asyncio.wait_for(
+                        proc.stdout.readline(), timeout=step_timeout
+                    )
+                except asyncio.TimeoutError as exc:
+                    await _kill_proc()
+                    raise RuntimeError(f"{phase_label}超时（源流长时间无进度响应）") from exc
                 if not line_bytes:
                     break
                 line = line_bytes.decode("utf-8", errors="ignore").strip()
@@ -406,7 +449,7 @@ class JobManager:
                             job.message = f"{phase_label} {_format_mmss(out_time_sec)}{size_hint}"
                         self._notify(job)
 
-            rc = await asyncio.wait_for(proc.wait(), timeout=300)
+            rc = await asyncio.wait_for(proc.wait(), timeout=max(5.0, min(300.0, deadline - time.monotonic())))
             stderr_bytes = await stderr_task if stderr_task else b""
             return rc, stderr_bytes.decode("utf-8", errors="ignore").strip()
         finally:
@@ -800,6 +843,9 @@ class JobManager:
                 opts["postprocessor_args"] = {"merger": ["-movflags", "+faststart"]}
 
             with yt_dlp.YoutubeDL(opts) as ydl:
+                cookie_val = (stored.headers or {}).get("Cookie") or (stored.headers or {}).get("cookie")
+                if cookie_val:
+                    apply_cookie_header_to_ydl(ydl, target_url, cookie_val)
                 ydl.download([target_url])
 
             if expected_path.exists() and expected_path.stat().st_size > 0:

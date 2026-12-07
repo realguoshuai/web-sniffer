@@ -40,6 +40,7 @@ class SniffRequest(BaseModel):
     url: str = Field(..., min_length=4, max_length=4096)
     mobile_mode: bool = False
     custom_cookie: str | None = Field(default=None, max_length=8192)
+    force_browser: bool = False
 
 
 class ScreenshotRequest(BaseModel):
@@ -51,6 +52,7 @@ class ScreenshotRequest(BaseModel):
 class JobCreateRequest(BaseModel):
     media_id: str = Field(..., min_length=4, max_length=64)
     kind: str = Field(..., pattern="^(hls_mp4|ytdlp_mp4|dash_mux|extract_mp3)$")
+    force: bool = False
 
 
 class NovelInspectRequest(BaseModel):
@@ -195,6 +197,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 payload.url,
                 mobile_mode=payload.mobile_mode,
                 custom_cookie=payload.custom_cookie,
+                force_browser=payload.force_browser,
             )
             return result.to_dict()
         except SSRFBlockedError as exc:
@@ -224,7 +227,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not stored:
             raise HTTPException(status_code=404, detail="资源已过期，请重新嗅探该网页")
         try:
-            job = job_manager.create_job(stored, payload.kind)
+            job = job_manager.create_job(stored, payload.kind, force=payload.force)
             return job.snapshot()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

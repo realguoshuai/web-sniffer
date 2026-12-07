@@ -1179,6 +1179,7 @@ class SnifferEngine:
         *,
         mobile_mode: bool = False,
         custom_cookie: str | None = None,
+        force_browser: bool = False,
     ) -> SniffResult:
         started = time.perf_counter()
         normalized_input = _normalize_public_share_url(url.strip())
@@ -1203,7 +1204,7 @@ class SnifferEngine:
             )
 
         # 2.5. Static HTML zero-browser fast-path for CMS/DPlayer pages with verified inline videos.
-        if static_html:
+        if static_html and not force_browser:
             static_res = await self._try_static_html_sniff(
                 resolved_url,
                 static_html,
@@ -1315,6 +1316,7 @@ class SnifferEngine:
             audios=audios,
             images=images,
             files=[],
+            warnings=list(res.warnings),
         )
 
     async def capture_screenshot(

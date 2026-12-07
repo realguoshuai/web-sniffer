@@ -79,6 +79,7 @@ const els = {
   loadingSub: document.getElementById("loading-sub"),
   resultPanel: document.getElementById("result-panel"),
   resultPageTitle: document.getElementById("result-page-title"),
+  deepSniffBtn: document.getElementById("deep-sniff-btn"),
   resultElapsed: document.getElementById("result-elapsed"),
   resultPageUrl: document.getElementById("result-page-url"),
   resultWarnings: document.getElementById("result-warnings"),
@@ -302,16 +303,20 @@ function setBusy(busy, title = "正在深度嗅探网页资源...", sub = "自�
   els.loadingPanel.classList.toggle("hidden", !busy);
 }
 
-function getRequestPayload(url) {
+function getRequestPayload(url, { forceBrowser = false } = {}) {
   const cookie = els.customCookieInput.value.trim();
-  return {
+  const payload = {
     url,
     mobile_mode: els.mobileModeToggle.checked,
     custom_cookie: cookie || null,
   };
+  if (forceBrowser) {
+    payload.force_browser = true;
+  }
+  return payload;
 }
 
-async function runSniff(rawInput) {
+async function runSniff(rawInput, { forceBrowser = false } = {}) {
   const url = extractFirstUrl(rawInput || els.urlInput.value);
   if (!url || !/^https?:\/\//i.test(url)) {
     showToast("请输入有效的 http:// 或 https:// 网页链接");
@@ -327,11 +332,17 @@ async function runSniff(rawInput) {
   state.readyBatchFiles = null;
   updateBatchBar();
 
-  setBusy(true);
+  setBusy(
+    true,
+    forceBrowser ? "正在启动浏览器深度嗅探..." : "正在深度嗅探网页资源...",
+    forceBrowser
+      ? "跳过静态快路径，完整执行页面脚本并捕获动态视频流"
+      : "自动分流大站解析、小众网页抓包与文件识别"
+  );
   try {
     const result = await apiJson("/api/sniff", {
       method: "POST",
-      body: JSON.stringify(getRequestPayload(url)),
+      body: JSON.stringify(getRequestPayload(url, { forceBrowser })),
     });
     state.result = result;
     saveHistory(result.page_url || url, result.page_title);
@@ -406,6 +417,11 @@ function renderResult() {
   els.resultPageTitle.textContent = res.page_title || "网页嗅探结果";
   els.resultPageUrl.textContent = res.page_url;
   els.resultElapsed.textContent = `${(res.elapsed_ms / 1000).toFixed(1)}s`;
+  if (els.deepSniffBtn) {
+    const canDeepResniff =
+      res.videos.length === 0 || res.videos.some((v) => v.source === "static");
+    els.deepSniffBtn.classList.toggle("hidden", !canDeepResniff);
+  }
 
   if (res.warnings && res.warnings.length) {
     els.resultWarnings.textContent = res.warnings.join("；");
@@ -434,60 +450,44 @@ function renderResult() {
   renderFiles(res.files);
 }
 
-function runMediaJob(item, kind, progressHost) {
-  const cacheKey = `${item.id}:${kind}`;
-  const existing = state.completedJobs.get(cacheKey);
-  if (existing && existing.download_url) {
-    return fetch(existing.download_url, {
-      credentials: "same-origin",
-      headers: { Range: "bytes=0-0" },
-    })
-      .then((res) => {
-        if (res.ok || res.status === 206) {
-          res.body?.cancel?.().catch(() => {});
-          return existing;
-        }
-        state.completedJobs.delete(cacheKey);
-        return runMediaJob(item, kind, progressHost);
-      })
-      .catch(() => {
-        state.completedJobs.delete(cacheKey);
-        return runMediaJob(item, kind, progressHost);
-      });
-  }
-
-  return new Promise(async (resolve, reject) => {
-    let job;
-    try {
-      job = await apiJson("/api/jobs", {
-        method: "POST",
-        body: JSON.stringify({ media_id: item.id, kind }),
-      });
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
+function subscribeJobSse(
+  job,
+  progressHost,
+  {
+    initialMessage = "处理中...",
+    fallbackFilename = "",
+    fallbackMime = "application/octet-stream",
+    cancelMessage = "已取消任务",
+    errorMessage = "任务处理失败",
+    hideOnDoneDelay = 900,
+    initialWidth = null,
+    onDone = null,
+  } = {}
+) {
+  return new Promise((resolve, reject) => {
     if (job.status === "done") {
-      state.completedJobs.set(cacheKey, job);
+      onDone?.(job);
       resolve(job);
       return;
     }
 
     progressHost.classList.remove("hidden");
+    const fillClass = initialWidth === null ? "job-progress-fill indeterminate js-job-fill" : "job-progress-fill js-job-fill";
+    const fillStyle = initialWidth === null ? "" : ` style="width: ${initialWidth}%"`;
     progressHost.innerHTML = `
       <div class="job-progress-head">
-        <span class="js-job-msg">${job.message || "处理中..."}</span>
+        <span class="js-job-msg"></span>
         <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
       </div>
       <div class="job-progress-track">
-        <div class="job-progress-fill indeterminate js-job-fill"></div>
+        <div class="${fillClass}"${fillStyle}></div>
       </div>
     `;
 
     const msgEl = progressHost.querySelector(".js-job-msg");
     const fillEl = progressHost.querySelector(".js-job-fill");
     const cancelBtn = progressHost.querySelector(".js-job-cancel");
+    msgEl.textContent = job.message || initialMessage;
 
     let es = null;
     let settled = false;
@@ -512,13 +512,13 @@ function runMediaJob(item, kind, progressHost) {
       }
     };
 
-    cancelBtn.addEventListener("click", async () => {
+    cancelBtn.addEventListener("click", () => {
       cancelBtn.disabled = true;
       fetch(`/api/jobs/${job.id}`, { method: "DELETE", credentials: "same-origin" }).catch(() => {});
       if (!settled) {
         settled = true;
         cleanup(0);
-        reject(new Error("已取消任务"));
+        reject(new Error(cancelMessage));
       }
     });
 
@@ -542,8 +542,8 @@ function runMediaJob(item, kind, progressHost) {
             progress: 100,
             message: "处理完成",
             download_url: `/api/jobs/${job.id}/file`,
-            filename: lastSnap?.filename || job.filename || item.filename,
-            mime: lastSnap?.mime || job.mime || (kind === "extract_mp3" ? "audio/mpeg" : "video/mp4"),
+            filename: lastSnap?.filename || job.filename || fallbackFilename,
+            mime: lastSnap?.mime || job.mime || fallbackMime,
             size: totalSize,
           };
         }
@@ -582,17 +582,17 @@ function runMediaJob(item, kind, progressHost) {
 
         if (snap.status === "done" && !settled) {
           settled = true;
-          state.completedJobs.set(cacheKey, snap);
-          cleanup(900);
+          onDone?.(snap);
+          cleanup(hideOnDoneDelay);
           resolve(snap);
         } else if (snap.status === "cancelled" && !settled) {
           settled = true;
           cleanup(0);
-          reject(new Error("已取消任务"));
+          reject(new Error(cancelMessage));
         } else if (snap.status === "error" && !settled) {
           settled = true;
           cleanup(0);
-          reject(new Error(snap.error || "媒体处理失败"));
+          reject(new Error(snap.error || errorMessage));
         }
       };
 
@@ -616,11 +616,11 @@ function runMediaJob(item, kind, progressHost) {
         if (settled) return;
         if (recovered) {
           settled = true;
-          state.completedJobs.set(cacheKey, recovered);
+          onDone?.(recovered);
           fillEl.classList.remove("indeterminate");
           fillEl.style.width = "100%";
           msgEl.textContent = "云端已完成，准备拉取...";
-          cleanup(900);
+          cleanup(hideOnDoneDelay);
           resolve(recovered);
           return;
         }
@@ -632,6 +632,47 @@ function runMediaJob(item, kind, progressHost) {
     };
 
     connectSse();
+  });
+}
+
+async function runMediaJob(item, kind, progressHost, { force = false } = {}) {
+  const cacheKey = `${item.id}:${kind}`;
+  if (force) {
+    state.completedJobs.delete(cacheKey);
+  } else {
+    const existing = state.completedJobs.get(cacheKey);
+    if (existing && existing.download_url) {
+      try {
+        const res = await fetch(existing.download_url, {
+          credentials: "same-origin",
+          headers: { Range: "bytes=0-0" },
+        });
+        if (res.ok || res.status === 206) {
+          res.body?.cancel?.().catch(() => {});
+          return existing;
+        }
+      } catch {
+        // Stale cache; fall through to recreate.
+      }
+      state.completedJobs.delete(cacheKey);
+    }
+  }
+
+  const jobPayload = { media_id: item.id, kind };
+  if (force) jobPayload.force = true;
+  const job = await apiJson("/api/jobs", {
+    method: "POST",
+    body: JSON.stringify(jobPayload),
+  });
+
+  return subscribeJobSse(job, progressHost, {
+    initialMessage: "处理中...",
+    fallbackFilename: item.filename,
+    fallbackMime: kind === "extract_mp3" ? "audio/mpeg" : "video/mp4",
+    cancelMessage: "已取消任务",
+    errorMessage: "媒体处理失败",
+    hideOnDoneDelay: 900,
+    onDone: (snap) => state.completedJobs.set(cacheKey, snap),
   });
 }
 
@@ -658,6 +699,7 @@ function renderVideos(videos) {
     network: "网络抓包",
     dom: "页面节点",
     script: "脚本提取",
+    static: "极速静态",
     ytdlp: "平台解析",
     direct: "直链资源",
   };
@@ -779,12 +821,12 @@ function renderVideos(videos) {
   }
 }
 
-async function resolveVideoMediaUrl(video, progressBox) {
+async function resolveVideoMediaUrl(video, progressBox, { force = false } = {}) {
   const jobKind = getJobKindForVideo(video);
   if (!jobKind) {
     return { url: `/api/media/${video.id}`, filename: video.filename, mime: video.mime };
   }
-  const job = await runMediaJob(video, jobKind, progressBox);
+  const job = await runMediaJob(video, jobKind, progressBox, { force });
   video.size = job.size || video.size;
   return { url: job.download_url, filename: job.filename, mime: job.mime };
 }
@@ -993,6 +1035,7 @@ function restartBgTask(taskId) {
   task.status = "queued";
   task.cancelled = false;
   task.saved = false;
+  task.forceFresh = true;
   task.readyFile = null;
   task.el.classList.remove("error", "done", "saved");
   task.badgeEl.classList.remove("badge-warn", "badge-direct");
@@ -1221,7 +1264,9 @@ async function pumpBgQueue() {
 async function runMp3ExtractInTask(task) {
   const item = task.item;
   const progressBox = task.bodyEl;
-  const job = await runMediaJob(item, "extract_mp3", progressBox);
+  const force = Boolean(task.forceFresh);
+  task.forceFresh = false;
+  const job = await runMediaJob(item, "extract_mp3", progressBox, { force });
   const dlUrl = `${job.download_url}?download=1`;
   const externalUrl = await buildExternalDownloadUrl(dlUrl);
   if (isIOSDevice()) {
@@ -1992,8 +2037,10 @@ async function runPhotosDownloadInTask(task) {
   }
 
   if (!file) {
+    const force = Boolean(task.forceFresh);
+    task.forceFresh = false;
     if (item.kind === "video") {
-      const resolved = await resolveVideoMediaUrl(item, progressBox);
+      const resolved = await resolveVideoMediaUrl(item, progressBox, { force });
       mediaUrl = resolved.url;
       filename = resolved.filename;
       mime = resolved.mime;
@@ -2430,7 +2477,9 @@ async function runFileDownloadInTask(task) {
   }
 
   if (item.kind === "video") {
-    const resolved = await resolveVideoMediaUrl(item, progressBox);
+    const force = Boolean(task.forceFresh);
+    task.forceFresh = false;
+    const resolved = await resolveVideoMediaUrl(item, progressBox, { force });
     dlUrl = `${resolved.url}?download=1`;
     filename = resolved.filename;
     mime = resolved.mime || "video/mp4";
@@ -2638,7 +2687,7 @@ function renderFiles(files) {
     if (isMagnet) {
       actionsHtml = `
         <button class="btn btn-primary btn-sm js-file-copy" type="button">复制磁力链接</button>
-        <a class="btn btn-glass btn-sm" href="${file.url}" style="text-decoration:none">唤起下载器</a>
+        <a class="btn btn-glass btn-sm js-file-magnet" style="text-decoration:none">唤起下载器</a>
       `;
     } else if (isHugeForIOS) {
       actionsHtml = `
@@ -2676,6 +2725,10 @@ function renderFiles(files) {
     `;
     card.querySelector(".media-name").textContent = file.filename;
     card.querySelector(".media-source-url").textContent = file.url;
+    const magnetLink = card.querySelector(".js-file-magnet");
+    if (magnetLink && /^magnet:/i.test(file.url || "")) {
+      magnetLink.href = file.url;
+    }
     const progressBox = card.querySelector(".job-progress-box");
 
     const copyBtn = card.querySelector(".js-file-copy");
@@ -3045,62 +3098,14 @@ async function runNovelExport(format) {
       }),
     });
 
-    const finished = await new Promise((resolve, reject) => {
-      const box = els.novelProgressBox;
-      box.classList.remove("hidden");
-      box.innerHTML = `
-        <div class="job-progress-head">
-          <span class="js-job-msg">${job.message || "正在抓取章节..."}</span>
-          <button class="btn btn-danger-soft btn-xs js-job-cancel" type="button">取消</button>
-        </div>
-        <div class="job-progress-track">
-          <div class="job-progress-fill js-job-fill" style="width: 2%"></div>
-        </div>
-      `;
-      const msgEl = box.querySelector(".js-job-msg");
-      const fillEl = box.querySelector(".js-job-fill");
-      const cancelBtn = box.querySelector(".js-job-cancel");
-
-      const es = new EventSource(`/api/jobs/${job.id}/events`, { withCredentials: true });
-      let settled = false;
-
-      cancelBtn.addEventListener("click", async () => {
-        cancelBtn.disabled = true;
-        await fetch(`/api/jobs/${job.id}`, { method: "DELETE", credentials: "same-origin" });
-      });
-
-      es.onmessage = (ev) => {
-        let snap;
-        try {
-          snap = JSON.parse(ev.data);
-        } catch {
-          return;
-        }
-        msgEl.textContent = snap.message || "处理中...";
-        if (typeof snap.progress === "number") {
-          fillEl.style.width = `${snap.progress}%`;
-        }
-        if (snap.status === "done" && !settled) {
-          settled = true;
-          es.close();
-          resolve(snap);
-        } else if (snap.status === "cancelled" && !settled) {
-          settled = true;
-          es.close();
-          reject(new Error("已取消小说抓取"));
-        } else if (snap.status === "error" && !settled) {
-          settled = true;
-          es.close();
-          reject(new Error(snap.error || "小说打包失败"));
-        }
-      };
-      es.onerror = () => {
-        if (!settled) {
-          settled = true;
-          es.close();
-          reject(new Error("进度连接中断，请重试"));
-        }
-      };
+    const finished = await subscribeJobSse(job, els.novelProgressBox, {
+      initialMessage: "正在抓取章节...",
+      fallbackFilename: job.filename || `novel.${format}`,
+      fallbackMime: format === "epub" ? "application/epub+zip" : "text/plain; charset=utf-8",
+      cancelMessage: "已取消小说抓取",
+      errorMessage: "小说打包失败",
+      hideOnDoneDelay: 0,
+      initialWidth: 2,
     });
 
     const novelDlUrl = `${finished.download_url}?download=1`;
@@ -3198,6 +3203,9 @@ els.pasteSniffBtn.addEventListener("click", async () => {
 });
 
 els.sniffBtn.addEventListener("click", () => runSniff());
+els.deepSniffBtn?.addEventListener("click", () =>
+  runSniff(state.result?.page_url || els.urlInput.value, { forceBrowser: true })
+);
 els.novelBtn.addEventListener("click", () => runNovelInspect());
 els.novelHintBtn.addEventListener("click", () => runNovelInspect());
 els.screenshotBtn.addEventListener("click", () => runScreenshot());

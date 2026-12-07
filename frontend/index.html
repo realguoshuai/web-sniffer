@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/static/style.css?v=20261206a" />
+  <link rel="stylesheet" href="/static/style.css?v=20261207a" />
 </head>
 <body>
   <!-- Ambient Aurora Backdrop -->
@@ -165,7 +165,10 @@
         <div class="glass-card result-meta">
           <div class="result-title-row">
             <h2 id="result-page-title"></h2>
-            <span id="result-elapsed" class="pill-tag"></span>
+            <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
+              <button id="deep-sniff-btn" class="btn btn-glass btn-xs hidden" type="button" title="跳过静态快路径，强启浏览器抓取 JS 动态视频">深度重嗅</button>
+              <span id="result-elapsed" class="pill-tag"></span>
+            </div>
           </div>
           <p id="result-page-url" class="muted url-truncate"></p>
           <div id="result-warnings" class="warnings hidden"></div>
@@ -320,6 +323,6 @@
   <!-- Floating Capsule Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261206a"></script>
+  <script type="module" src="/static/app.js?v=20261207a"></script>
 </body>
 </html>

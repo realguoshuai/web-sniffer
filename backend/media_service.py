@@ -409,17 +409,26 @@ class MediaService:
         ttl = max_age_seconds if max_age_seconds is not None else self._settings.media_ttl_seconds
         cutoff = time.time() - ttl
         removed = 0
-        if not self._settings.temp_dir.exists():
-            return 0
-        for path in self._settings.temp_dir.iterdir():
-            if not path.is_file():
-                continue
-            try:
-                if path.stat().st_mtime < cutoff:
-                    path.unlink(missing_ok=True)
-                    removed += 1
-            except OSError:
-                continue
+        if self._settings.temp_dir.exists():
+            for path in self._settings.temp_dir.iterdir():
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime >= cutoff:
+                    continue
+                try:
+                    if path.is_file():
+                        path.unlink(missing_ok=True)
+                        removed += 1
+                    elif path.is_dir() and path.name.startswith(("hls_job_", "hls_", "dash_job_")):
+                        shutil.rmtree(path, ignore_errors=True)
+                        removed += 1
+                except OSError:
+                    continue
+        for mid, lock in list(self._hls_locks.items()):
+            if not lock.locked():
+                self._hls_locks.pop(mid, None)
         return removed
 
     async def _send_safe_request(
