@@ -26,6 +26,11 @@ def _get_exe_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _resolve_cookie_file(exe_dir: Path | None = None) -> Path:
+    """cookie.txt lives next to SaveFlow.exe so the user just drops the file there."""
+    return (exe_dir or _get_exe_dir()) / "cookie.txt"
+
+
 def _get_base_dirs() -> list[Path]:
     dirs: list[Path] = [_get_exe_dir()]
     meipass = getattr(sys, "_MEIPASS", None)
@@ -303,6 +308,8 @@ def main() -> None:
     # Allow Windows local proxy Fake-IP DNS (e.g. 198.18.x.x); scheme whitelist still blocks file:// etc.
     os.environ.setdefault("ALLOW_PRIVATE_URLS", "1")
     os.environ.setdefault("MAX_CONCURRENT_SNIFFS", "2")
+    # Built-in login cookie: drop cookie.txt next to SaveFlow.exe and it is picked up automatically.
+    os.environ.setdefault("COOKIE_FILE", str(_resolve_cookie_file()))
 
     from backend.config import get_settings
     from backend.main import create_app

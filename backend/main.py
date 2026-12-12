@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.config import Settings, get_settings
+from backend.cookie_vault import CookieVault
 from backend.job_manager import JobManager
 from backend.media_service import MediaService, build_content_disposition
 from backend.novel_engine import MAX_NOVEL_CHAPTERS, NovelInspectResult, inspect_novel_url
@@ -91,6 +92,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     sniffer = SnifferEngine(cfg, store)
     media_service = MediaService(cfg)
     job_manager = JobManager(cfg)
+    cookie_vault = CookieVault.build(cfg.default_cookie, cfg.cookie_file)
+    if cookie_vault:
+        logger.info("内置 Cookie 已加载，作用域: %s", ", ".join(cookie_vault.domains))
     # novel_id -> (NovelInspectResult, custom_cookie, created_at)
     novel_sessions: dict[str, tuple[NovelInspectResult, str | None, float]] = {}
 
@@ -163,6 +167,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "authenticated": auth.verify_session_token(token),
         }
 
+    @app.get("/api/cookie/status", dependencies=[Depends(require_auth)])
+    async def cookie_status() -> dict:
+        """Report whether a built-in cookie exists — domains only, never the values."""
+        return {"builtin": bool(cookie_vault), "domains": cookie_vault.domains}
+
     @app.post("/api/auth/login")
     async def auth_login(
         payload: LoginRequest, request: Request, response: Response
@@ -196,7 +205,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result = await sniffer.sniff(
                 payload.url,
                 mobile_mode=payload.mobile_mode,
-                custom_cookie=payload.custom_cookie,
+                custom_cookie=cookie_vault.merge(payload.url, payload.custom_cookie),
                 force_browser=payload.force_browser,
             )
             return result.to_dict()
@@ -212,7 +221,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item = await sniffer.capture_screenshot(
                 payload.url,
                 mobile_mode=payload.mobile_mode,
-                custom_cookie=payload.custom_cookie,
+                custom_cookie=cookie_vault.merge(payload.url, payload.custom_cookie),
             )
             return item.to_dict()
         except SSRFBlockedError as exc:
@@ -294,7 +303,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def inspect_novel(payload: NovelInspectRequest) -> dict:
         _prune_novels()
         try:
-            clean_cookie = (payload.custom_cookie or "").strip() or None
+            clean_cookie = cookie_vault.merge(payload.url, payload.custom_cookie)
             result = await inspect_novel_url(
                 payload.url,
                 custom_cookie=clean_cookie,

@@ -31,7 +31,19 @@
 ### 5. 安全与隐私防线
 - **公网强制口令**：通过 `ACCESS_PIN` 启用 HMAC-SHA256 签名 `HttpOnly` Cookie 鉴权（30 天有效）与防爆破错误限流。
 - **严格 SSRF 防护**：协议白名单（仅 `http/https`）、拦截私网/回环 IP 与多跳重定向绕过；仅允许代理本次嗅探登记过的 `media_id`。
-- **自定义 Cookie（可选）**：如需抓取你自己已登录站点的资源，可在折叠区临时粘贴 Cookie——仅在本次请求内存中透传，绝不落盘、不写入日志。
+- **自定义 Cookie（可选）**：如需抓取你自己已登录站点的资源，可在折叠区临时粘贴 Cookie——粘贴一次即记住，下次自动复用。
+- **内置 Cookie（可选）**：把 Cookie 预置进 App，打开即用、无需再粘贴。按**域名隔离**保存，`x.com` 的 Cookie 只会发往 x.com，不会泄露给其他站点。两种来源，优先级高的在前：
+  1. 环境变量 `DEFAULT_COOKIE`（云部署如 Railway 用这个）
+  2. 桌面版放在 `SaveFlow.exe` 同目录的 `cookie.txt`（或用 `COOKIE_FILE` 自定义路径）
+
+  文件格式为 `域名 空格 Cookie`，一行一条，支持 `#` 注释；也接受纯 JSON `{"x.com": "auth_token=..."}`：
+
+  ```text
+  # x.com auth_token 约 3 个月有效，过期需重取
+  x.com auth_token=xxxx; ct0=yyyy
+  ```
+
+  请求里手动粘贴的 Cookie 优先级最高，会覆盖内置值。`cookie.txt` 已在 `.gitignore` 中，**不会进入仓库**。
 
 ---
 

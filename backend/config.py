@@ -56,6 +56,16 @@ class Settings:
         default_factory=lambda: os.getenv("ALLOW_PRIVATE_URLS", "").lower()
         in {"1", "true", "yes"}
     )
+    # Built-in login cookie, so the user never has to paste one per device.
+    # Kept out of the repo on purpose: DEFAULT_COOKIE (hosted) or cookie.txt (desktop).
+    default_cookie: str = field(default_factory=lambda: os.getenv("DEFAULT_COOKIE", "").strip())
+    cookie_file: Path | None = field(
+        default_factory=lambda: (
+            Path(os.getenv("COOKIE_FILE")).expanduser()
+            if os.getenv("COOKIE_FILE", "").strip()
+            else Path.cwd() / "cookie.txt"
+        )
+    )
 
     def __post_init__(self) -> None:
         if not self.session_secret:

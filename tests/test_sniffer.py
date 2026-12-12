@@ -896,6 +896,16 @@ def test_mobile_novel_paginated_toc_onclick_subpages_and_sitemap_filtered(
         assert "本章未完" not in txt
 
 
+def test_desktop_launcher_points_cookie_file_next_to_exe(tmp_path: Path) -> None:
+    import desktop_launcher as dl
+
+    exe_dir = tmp_path / "SaveFlow"
+    exe_dir.mkdir()
+    resolved = dl._resolve_cookie_file(exe_dir)
+    # Desktop build reads cookie.txt next to SaveFlow.exe — the user just drops the file there.
+    assert resolved == exe_dir / "cookie.txt"
+
+
 def test_desktop_launcher_env_profile_and_early_exit_lifecycle(tmp_path: Path) -> None:
     import desktop_launcher as dl
 
@@ -2890,6 +2900,185 @@ def test_no_spurious_login_warning_from_ytdlp_cookie_header_deprecation() -> Non
     # Real login-required warnings must still be translated.
     real = "This video requires login to view, please use --cookies"
     assert translate_ytdlp_warnings([real]) != []
+
+
+def test_cookie_vault_scopes_builtin_cookie_to_its_domain() -> None:
+    from backend.cookie_vault import CookieVault, normalize_cookie, parse_cookie_source
+
+    # Messy pasted text is normalized exactly like the frontend does.
+    assert normalize_cookie("Cookie: a=1;\nb=2\n\n") == "a=1; b=2"
+    # JSON map and "domain cookie" lines are both accepted; comments are ignored.
+    assert parse_cookie_source('{"x.com": "auth_token=tok; ct0=csrf"}') == [
+        ("x.com", "auth_token=tok; ct0=csrf")
+    ]
+    assert parse_cookie_source(
+        "# comment\n// also a comment\n\nx.com auth_token=tok; ct0=csrf\n"
+    ) == [("x.com", "auth_token=tok; ct0=csrf")]
+
+    vault = CookieVault.build(
+        "x.com auth_token=tok; ct0=csrf\napi.x.com auth_token=api_token",
+        None,
+    )
+    # Domain scoping: the X cookie never leaks to an unrelated site.
+    assert vault.for_url("https://x.com/a/status/1") == "auth_token=tok; ct0=csrf"
+    assert vault.for_url("https://example.com/") is None
+    assert vault.for_url("https://mobile.twitter.com/a") is None
+    # Most specific domain wins.
+    assert vault.for_url("https://api.x.com/1.1/guest/activate.json") == "auth_token=api_token"
+    # An explicit request cookie always wins; blank falls back to the built-in one.
+    assert vault.merge("https://x.com/a", "mine=1") == "mine=1"
+    assert vault.merge("https://x.com/a", "   ") == "auth_token=tok; ct0=csrf"
+    # The UI may only ever learn the configured domains, never the values.
+    assert vault.domains == ["api.x.com", "x.com"]
+
+
+def test_cookie_file_is_loaded_and_env_overrides_it(tmp_path: Path) -> None:
+    from backend.cookie_vault import CookieVault
+
+    cookie_file = tmp_path / "cookie.txt"
+    cookie_file.write_text("x.com from_file=1\n", encoding="utf-8")
+    assert CookieVault.build(None, cookie_file).for_url("https://x.com/a") == "from_file=1"
+    # DEFAULT_COOKIE (hosted platform) wins over a cookie.txt shipped next to the exe.
+    assert (
+        CookieVault.build("x.com from_env=1", cookie_file).for_url("https://x.com/a")
+        == "from_env=1"
+    )
+    # A missing file must never raise on a fresh install.
+    assert CookieVault.build(None, tmp_path / "nope.txt").for_url("https://x.com/a") is None
+
+
+def test_settings_expose_default_cookie_and_cookie_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEFAULT_COOKIE", "  x.com a=1  ")
+    monkeypatch.setenv("COOKIE_FILE", str(tmp_path / "cookie.txt"))
+    cfg = Settings(access_pin="")
+    assert cfg.default_cookie == "x.com a=1"
+    assert cfg.cookie_file == tmp_path / "cookie.txt"
+
+    monkeypatch.delenv("DEFAULT_COOKIE")
+    monkeypatch.delenv("COOKIE_FILE")
+    cfg2 = Settings(access_pin="")
+    assert cfg2.default_cookie == ""
+    assert cfg2.cookie_file is not None and cfg2.cookie_file.name == "cookie.txt"
+
+
+def test_builtin_cookie_is_used_and_domain_gated_on_sniff(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    # Built-in cookie for the mock host: a sniff with no pasted cookie still logs in.
+    cfg = Settings(
+        access_pin="pin-cookie",
+        temp_dir=tmp_path,
+        allow_private_urls=True,
+        default_cookie="127.0.0.1 vip_demo=ok",
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin-cookie"}).status_code == 200
+        auto = client.post("/api/sniff", json={"url": f"{mock_site_url}protected"})
+        assert auto.status_code == 200, auto.text
+        assert len(auto.json()["files"]) == 1, auto.json()
+
+    # A cookie scoped to another site must never be attached to the mock host.
+    cfg_other = Settings(
+        access_pin="pin-cookie",
+        temp_dir=tmp_path,
+        allow_private_urls=True,
+        default_cookie="example.com vip_demo=ok",
+    )
+    app_other = create_app(cfg_other)
+    with TestClient(app_other) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin-cookie"}).status_code == 200
+        blocked = client.post("/api/sniff", json={"url": f"{mock_site_url}protected"})
+        assert blocked.status_code == 200, blocked.text
+        assert blocked.json()["files"] == []
+
+
+def test_cookie_status_endpoint_only_reveals_domains(
+    tmp_path: Path, mock_site_url: str
+) -> None:
+    cfg = Settings(
+        access_pin="pin-cookie-status",
+        temp_dir=tmp_path,
+        allow_private_urls=True,
+        default_cookie="x.com auth_token=SECRET_TOKEN; ct0=SECRET_CSRF",
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # Auth-gated like every other API.
+        assert client.get("/api/cookie/status").status_code == 401
+        assert client.post("/api/auth/login", json={"pin": "pin-cookie-status"}).status_code == 200
+        res = client.get("/api/cookie/status")
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["builtin"] is True
+        assert data["domains"] == ["x.com"]
+        # The cookie value itself must never leave the server.
+        assert "SECRET_TOKEN" not in res.text and "SECRET_CSRF" not in res.text
+
+    app_empty = create_app(
+        Settings(access_pin="", temp_dir=tmp_path, allow_private_urls=True, cookie_file=None)
+    )
+    with TestClient(app_empty) as client:
+        empty = client.get("/api/cookie/status")
+        assert empty.status_code == 200
+        assert empty.json() == {"builtin": False, "domains": []}
+
+
+def test_frontend_shows_builtin_cookie_badge_and_does_not_require_pasting(
+    tmp_path: Path,
+) -> None:
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    cfg = Settings(
+        access_pin="",
+        temp_dir=tmp_path,
+        allow_private_urls=True,
+        default_cookie="x.com auth_token=SECRET; ct0=SECRET2",
+    )
+    app = create_app(cfg)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(40):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_context(viewport={"width": 412, "height": 892}).new_page()
+            page.goto(f"http://127.0.0.1:{port}/")
+            page.wait_for_selector("#cookie-builtin-badge", state="attached")
+            page.wait_for_timeout(400)
+
+            # A user opening the app for the first time sees that a cookie is already built in.
+            assert page.locator("#cookie-builtin-badge").is_visible(), (
+                "built-in cookie must be advertised so the user never pastes one"
+            )
+            badge_text = page.text_content("#cookie-builtin-badge") or ""
+            assert "x.com" in badge_text, badge_text
+            assert "SECRET" not in page.content(), "cookie values must never reach the page"
+            # The pill is marked too, so the state is visible while the drawer stays collapsed.
+            assert "has-cookie" in (page.get_attribute("#cookie-toggle-btn", "class") or "")
+            assert not page.locator("#cookie-drawer").is_visible()
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
 
 
 def test_cookie_is_persisted_and_prefilled_without_clicking(

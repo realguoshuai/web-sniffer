@@ -11,5 +11,8 @@ bin/
 *.spec
 *.ico
 *.log
+# 内置 Cookie：只放本机，绝不进仓库
+cookie.txt
+cookie.json
 
 

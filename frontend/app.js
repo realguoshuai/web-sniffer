@@ -68,6 +68,7 @@ const els = {
   cookieToggleBtn: document.getElementById("cookie-toggle-btn"),
   cookieDrawer: document.getElementById("cookie-drawer"),
   cookieSavedBadge: document.getElementById("cookie-saved-badge"),
+  cookieBuiltinBadge: document.getElementById("cookie-builtin-badge"),
   cookieClearBtn: document.getElementById("cookie-clear-btn"),
   mobileModeToggle: document.getElementById("mobile-mode-toggle"),
   customCookieInput: document.getElementById("custom-cookie-input"),
@@ -213,12 +214,43 @@ function persistCookie(raw) {
   syncCookieUi(value);
 }
 
+/** Domains of the server-side built-in cookie; empty when the app ships without one. */
+let builtinCookieDomains = [];
+
 function syncCookieUi(value) {
   const hasValue = Boolean((value || "").trim());
   els.cookieSavedBadge.classList.toggle("hidden", !hasValue);
+  // "清除已记住" only makes sense when a cookie was actually pasted on this device.
+  els.cookieClearBtn.classList.toggle("hidden", !hasValue);
   // Mark the pill so the user can tell a cookie is remembered without opening the drawer.
-  els.cookieToggleBtn.classList.toggle("has-cookie", hasValue);
-  els.cookieToggleBtn.title = hasValue ? "已记住 Cookie（点击查看或修改）" : "";
+  const builtin = builtinCookieDomains.length > 0;
+  const marked = hasValue || builtin;
+  els.cookieToggleBtn.classList.toggle("has-cookie", marked);
+  els.cookieToggleBtn.title = marked ? "已记住 Cookie（点击查看或修改）" : "";
+  // The built-in cookie only exists when the server was configured with one (DEFAULT_COOKIE / cookie.txt).
+  // It sits outside the drawer so a first-time visitor learns no pasting is needed at all.
+  els.cookieBuiltinBadge.classList.toggle("hidden", !builtin);
+  if (builtin) {
+    els.cookieBuiltinBadge.textContent = `✓ 内置 Cookie 已启用：${builtinCookieDomains.join("、")}，无需粘贴`;
+  }
+}
+
+/**
+ * Ask the backend whether it ships with a built-in cookie. Only the domains come back —
+ * the value itself never leaves the server — which is enough to tell the user that no
+ * pasting is needed on this device.
+ */
+async function initBuiltinCookie() {
+  try {
+    const res = await fetch("/api/cookie/status", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    builtinCookieDomains = Array.isArray(data.domains) ? data.domains : [];
+  } catch {
+    // Offline or blocked: fall back to the locally remembered cookie only.
+    builtinCookieDomains = [];
+  }
+  syncCookieUi(loadSavedCookie());
 }
 
 function initSavedCookie() {
@@ -3367,5 +3399,6 @@ function initDesktopHeartbeat() {
 initDesktopHeartbeat();
 initTheme();
 initSavedCookie();
+initBuiltinCookie();
 renderHistory();
 checkAuth().catch((err) => showToast(err.message || "初始化失败", 3500));

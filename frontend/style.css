@@ -536,6 +536,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 7px;
   min-height: 18px;
@@ -545,6 +546,34 @@ body {
   font-size: 11.5px;
   color: #10b981;
   font-weight: 600;
+  flex: 0 0 auto;
+}
+
+.cookie-builtin-badge {
+  font-size: 11.5px;
+  color: var(--primary-strong, #4f46e5);
+  font-weight: 600;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Visible without opening the drawer: the whole point is that no pasting is needed. */
+.cookie-builtin-hint {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: rgba(79, 70, 229, 0.08);
+  border: 1px solid rgba(79, 70, 229, 0.18);
+  color: var(--primary-strong, #4f46e5);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cookie-drawer-foot .text-btn {
