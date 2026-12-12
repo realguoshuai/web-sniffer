@@ -1197,11 +1197,15 @@ class SnifferEngine:
             return direct
 
         # 2. Dedicated platform fast-path via yt-dlp (non-generic extractors on resolved URL).
+        # A media-less yt-dlp result only carries failure hints (e.g. X login required); keep sniffing generically.
+        ytdlp_hints: list[str] = []
         ytdlp_res = await probe_with_ytdlp(resolved_url, custom_cookie=clean_cookie)
         if ytdlp_res is not None:
-            return self._register_ytdlp_result(
-                ytdlp_res, ua=ua, custom_cookie=clean_cookie, started=started
-            )
+            if ytdlp_res.videos or ytdlp_res.audios:
+                return self._register_ytdlp_result(
+                    ytdlp_res, ua=ua, custom_cookie=clean_cookie, started=started
+                )
+            ytdlp_hints.extend(ytdlp_res.warnings)
 
         # 2.5. Static HTML zero-browser fast-path for CMS/DPlayer pages with verified inline videos.
         if static_html and not force_browser:
@@ -1228,9 +1232,15 @@ class SnifferEngine:
         if not pw_res.videos and pw_res.page_url and pw_res.page_url != resolved_url:
             ytdlp_fallback = await probe_with_ytdlp(pw_res.page_url, custom_cookie=clean_cookie)
             if ytdlp_fallback is not None:
-                return self._register_ytdlp_result(
-                    ytdlp_fallback, ua=ua, custom_cookie=clean_cookie, started=started
-                )
+                if ytdlp_fallback.videos or ytdlp_fallback.audios:
+                    return self._register_ytdlp_result(
+                        ytdlp_fallback, ua=ua, custom_cookie=clean_cookie, started=started
+                    )
+                ytdlp_hints.extend(ytdlp_fallback.warnings)
+        if not pw_res.videos:
+            for hint in ytdlp_hints:
+                if hint not in pw_res.warnings:
+                    pw_res.warnings.append(hint)
         return pw_res
 
     def _register_ytdlp_result(

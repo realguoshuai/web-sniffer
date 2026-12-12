@@ -2728,3 +2728,132 @@ def test_frontend_static_label_deep_sniff_magnet_xss_force_redownload_and_novel_
 
 
 
+
+
+def test_x_cookie_lands_on_api_x_com_for_twitter_and_x_urls() -> None:
+    import yt_dlp
+    from backend.ytdlp_engine import apply_cookie_header_to_ydl
+
+    # yt-dlp TwitterIE reads auth_token / ct0 from https://api.x.com/1.1/ regardless of the input host.
+    for page_url in (
+        "https://twitter.com/heimao221/status/2131338771505508657",
+        "https://x.com/heimao221/status/2131338771505508657/video/1",
+        "https://mobile.twitter.com/heimao221/status/2131338771505508657",
+    ):
+        with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+            apply_cookie_header_to_ydl(ydl, page_url, "auth_token=tok_x; ct0=csrf_x")
+            for api_url in ("https://api.x.com/1.1/guest/activate.json", "https://x.com/i/api/graphql/abc"):
+                got = {c.name: c.value for c in ydl.cookiejar.get_cookies_for_url(api_url)}
+                assert got.get("auth_token") == "tok_x", (page_url, api_url, got)
+                assert got.get("ct0") == "csrf_x", (page_url, api_url, got)
+
+
+def test_ytdlp_x_sensitive_tweet_error_surfaces_login_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    import yt_dlp
+    from backend.ytdlp_engine import probe_with_ytdlp
+
+    def _raise_tombstone(self, url, *args, **kwargs):
+        raise yt_dlp.utils.DownloadError(
+            "ERROR: [twitter] 2131338771505508657: No video could be found in this tweet"
+        )
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", _raise_tombstone)
+    url = "https://x.com/heimao221/status/2131338771505508657/video/1"
+
+    res = asyncio.run(probe_with_ytdlp(url))
+    assert res is not None, "yt-dlp failure reason must not be swallowed"
+    assert not res.videos and not res.audios
+    assert any("auth_token" in w and "ct0" in w for w in res.warnings), res.warnings
+
+    res_cookie = asyncio.run(probe_with_ytdlp(url, custom_cookie="auth_token=a; ct0=b"))
+    assert res_cookie is not None
+    assert any("过期" in w for w in res_cookie.warnings), res_cookie.warnings
+
+    def _raise_nsfw(self, url, *args, **kwargs):
+        raise yt_dlp.utils.DownloadError(
+            "ERROR: [twitter] 1: NSFW tweet requires authentication. Use --cookies"
+        )
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", _raise_nsfw)
+    res_nsfw = asyncio.run(probe_with_ytdlp(url))
+    assert res_nsfw is not None
+    assert any("敏感" in w for w in res_nsfw.warnings), res_nsfw.warnings
+
+
+def test_build_presets_twitter_progressive_mp4_with_unknown_codecs_is_direct() -> None:
+    res = _build_presets(
+        {
+            "extractor_key": "Twitter",
+            "title": "x demo",
+            "webpage_url": "https://x.com/u/status/1",
+            "duration": 61.1,
+            "formats": [
+                {"format_id": "hls-audio-128000-Audio", "url": "https://video.twimg.com/a.m3u8",
+                 "ext": "mp4", "protocol": "m3u8_native", "vcodec": "none", "acodec": None, "tbr": 128},
+                {"format_id": "http-832", "url": "https://video.twimg.com/vid/360.mp4",
+                 "ext": "mp4", "protocol": "https", "vcodec": None, "acodec": None, "height": 360, "tbr": 832},
+                {"format_id": "http-2176", "url": "https://video.twimg.com/vid/720.mp4",
+                 "ext": "mp4", "protocol": "https", "vcodec": None, "acodec": None, "height": 720, "tbr": 2176},
+                {"format_id": "hls-679", "url": "https://video.twimg.com/v.m3u8",
+                 "ext": "mp4", "protocol": "m3u8_native", "vcodec": "avc1.640028", "acodec": "none",
+                 "height": 720, "tbr": 679},
+            ],
+        },
+        "https://x.com/u/status/1",
+    )
+    assert res is not None
+    top = res.videos[0]
+    assert top.height == 720
+    # Progressive twimg MP4 (audio+video muxed, codecs unreported) must be a direct link, not a server merge job.
+    assert top.ytdlp_format is None
+    assert top.url == "https://video.twimg.com/vid/720.mp4"
+
+
+def test_sniff_appends_ytdlp_login_hint_when_no_videos_found(
+    tmp_path: Path, mock_site_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.sniffer as sn
+    from backend.ytdlp_engine import YtDlpResult
+
+    hint = "X_LOGIN_HINT_FOR_TEST"
+
+    async def fake_probe(url: str, *, custom_cookie: str | None = None, timeout_seconds: float = 10.0):
+        return YtDlpResult(extractor="Twitter", title="", page_url=url, warnings=[hint])
+
+    playwright_calls: list[str] = []
+
+    async def fake_isolated(self, url, *, mobile_mode=False, custom_cookie=None, started=0.0):
+        playwright_calls.append(url)
+        return sn.SniffResult(
+            page_url=url, page_title="X", elapsed_ms=1, videos=[], audios=[], images=[], files=[]
+        )
+
+    monkeypatch.setattr(sn, "probe_with_ytdlp", fake_probe)
+    monkeypatch.setattr(sn.SnifferEngine, "_sniff_isolated", fake_isolated)
+
+    cfg = Settings(access_pin="pin-x-hint", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"pin": "pin-x-hint"}).status_code == 200
+        res = client.post("/api/sniff", json={"url": f"{mock_site_url}video/BV1demo123/"})
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["videos"] == []
+        # A failed yt-dlp probe (hint only, no media) must still fall through to the generic sniffer.
+        assert playwright_calls, "generic Playwright sniff must still run after a failed yt-dlp probe"
+        assert hint in data["warnings"], data["warnings"]
+
+
+def test_ytdlp_x_missing_ct0_csrf_error_surfaces_ct0_hint() -> None:
+    from backend.ytdlp_engine import translate_ytdlp_error
+
+    msg = (
+        "ERROR: [twitter] 2131338771505508657: Error(s) while querying API: "
+        "This request requires a matching csrf cookie and header."
+    )
+    hint = translate_ytdlp_error(
+        "https://x.com/heimao221/status/2131338771505508657", msg, has_cookie=True
+    )
+    assert hint is not None and "ct0" in hint and "缺少" in hint, hint
