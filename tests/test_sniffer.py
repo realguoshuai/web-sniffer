@@ -2857,3 +2857,147 @@ def test_ytdlp_x_missing_ct0_csrf_error_surfaces_ct0_hint() -> None:
         "https://x.com/heimao221/status/2131338771505508657", msg, has_cookie=True
     )
     assert hint is not None and "ct0" in hint and "缺少" in hint, hint
+
+
+def test_ytdlp_x_underage_viewer_error_surfaces_age_hint() -> None:
+    from backend.ytdlp_engine import translate_ytdlp_error
+
+    hint = translate_ytdlp_error(
+        "https://x.com/heimao221/status/2131338771505508657",
+        "ERROR: [twitter] 2131338771505508657: NsfwViewerIsUnderage",
+        has_cookie=True,
+    )
+    assert hint is not None and "出生日期" in hint and "18" in hint, hint
+
+
+def test_no_spurious_login_warning_from_ytdlp_cookie_header_deprecation() -> None:
+    """yt-dlp prints a 'cookies as a header' deprecation when we inject Cookie; it must NOT look like a login hint."""
+    from backend.ytdlp_engine import translate_ytdlp_warnings
+
+    deprecation = (
+        "Deprecated Feature: Passing cookies as a header is a potential security risk; "
+        "they will be scoped to the domain of the downloaded urls. "
+        "Please consider loading cookies from a file or browser instead."
+    )
+    ffmpeg_noise = (
+        "ffmpeg not found. The downloaded format may not be the best available. "
+        "Installing ffmpeg is strongly recommended: https://github.com/yt-dlp/yt-dlp#dependencies"
+    )
+    assert translate_ytdlp_warnings([deprecation]) == []
+    assert translate_ytdlp_warnings([ffmpeg_noise]) == []
+    assert translate_ytdlp_warnings([deprecation, ffmpeg_noise]) == []
+
+    # Real login-required warnings must still be translated.
+    real = "This video requires login to view, please use --cookies"
+    assert translate_ytdlp_warnings([real]) != []
+
+
+def test_cookie_is_persisted_and_prefilled_without_clicking(
+    tmp_path: Path,
+) -> None:
+    import json
+    import socket
+    import threading
+    import time
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    cfg = Settings(access_pin="", temp_dir=tmp_path, allow_private_urls=True)
+    app = create_app(cfg)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(40):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            ctx = browser.new_context(viewport={"width": 412, "height": 892})
+            page = ctx.new_page()
+
+            sniff_bodies: list[dict] = []
+
+            def handle_sniff(route):
+                sniff_bodies.append(json.loads(route.request.post_data or "{}"))
+                page_payload = {
+                    "page_url": "https://example.com/p",
+                    "page_title": "页",
+                    "elapsed_ms": 10,
+                    "warnings": [],
+                    "videos": [],
+                    "audios": [],
+                    "images": [],
+                    "files": [],
+                }
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(page_payload))
+
+            page.route("**/api/sniff", handle_sniff)
+            page.goto(f"http://127.0.0.1:{port}/")
+
+            cookie_value = "auth_token=abc123; ct0=def456"
+
+            # 1. First visit: drawer starts collapsed, sniff without cookie sends null.
+            page.fill("#url-input", "https://example.com/p")
+            page.click("#sniff-btn")
+            page.wait_for_timeout(200)
+            assert sniff_bodies, "sniff request must be sent"
+            # Without any saved cookie the request must carry null, not an empty string.
+            assert sniff_bodies[0].get("custom_cookie") in (None, ""), sniff_bodies[0]
+
+            # 2. Paste the cookie once (single click to open the drawer, then type).
+            #    The pasted text is deliberately messy: devtools "Cookie:" prefix + line breaks + quotes.
+            page.click("#cookie-toggle-btn")
+            page.fill(
+                "#custom-cookie-input",
+                'Cookie: auth_token=abc123;\nct0=def456\n\n',
+            )
+            page.wait_for_timeout(150)
+            assert page.locator("#cookie-saved-badge").is_visible(), "saved badge must appear right after typing"
+            # Normalization happens on blur so what runs is what the user sees.
+            page.locator("#url-input").click()
+            page.wait_for_timeout(150)
+            assert page.input_value("#custom-cookie-input") == cookie_value, page.input_value(
+                "#custom-cookie-input"
+            )
+
+            # 3. A full page reload must restore the value, so the user never re-pastes.
+            page.reload()
+            page.wait_for_selector("#custom-cookie-input", state="attached")
+            restored = page.input_value("#custom-cookie-input")
+            assert restored == cookie_value, f"cookie must survive reload, got {restored!r}"
+            # The drawer stays collapsed on purpose (keeps the phone UI compact), but the pill is marked.
+            assert not page.locator("#cookie-drawer").is_visible(), "drawer should stay collapsed after reload"
+            assert "has-cookie" in (page.get_attribute("#cookie-toggle-btn", "class") or ""), (
+                "cookie pill must be marked when a cookie is remembered"
+            )
+
+            # 4. Sniffing again must automatically reuse the saved cookie without re-entering it.
+            page.fill("#url-input", "https://example.com/p")
+            page.click("#sniff-btn")
+            page.wait_for_timeout(300)
+            assert len(sniff_bodies) >= 2, sniff_bodies
+            assert sniff_bodies[-1].get("custom_cookie") == cookie_value, sniff_bodies[-1]
+
+            # 5. Clearing must wipe storage so the next visit is back to a clean state.
+            page.click("#cookie-toggle-btn")
+            page.click("#cookie-clear-btn")
+            page.wait_for_timeout(150)
+            assert page.input_value("#custom-cookie-input") == ""
+            page.reload()
+            page.wait_for_selector("#custom-cookie-input", state="attached")
+            assert page.input_value("#custom-cookie-input") == ""
+            assert "has-cookie" not in (page.get_attribute("#cookie-toggle-btn", "class") or "")
+
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)

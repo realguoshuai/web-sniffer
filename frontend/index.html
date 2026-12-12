@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/static/style.css?v=20261207a" />
+  <link rel="stylesheet" href="/static/style.css?v=20261212a" />
 </head>
 <body>
   <!-- Ambient Aurora Backdrop -->
@@ -123,9 +123,13 @@
           <textarea
             id="custom-cookie-input"
             rows="2"
-            placeholder="可选：粘贴你已登录站点的 Cookie（仅本次请求内存透传，绝不保存或记录日志）"
+            placeholder="粘贴一次已登录站点的 Cookie，之后自动记住并复用（仅存在本机浏览器，不上传服务端）"
             spellcheck="false"
           ></textarea>
+          <div class="cookie-drawer-foot">
+            <span id="cookie-saved-badge" class="cookie-saved-badge hidden">✓ 已记住，下次自动使用</span>
+            <button id="cookie-clear-btn" class="text-btn" type="button">清除已记住</button>
+          </div>
         </div>
       </section>
 
@@ -323,6 +327,6 @@
   <!-- Floating Capsule Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261207a"></script>
+  <script type="module" src="/static/app.js?v=20261212a"></script>
 </body>
 </html>

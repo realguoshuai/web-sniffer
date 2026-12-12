@@ -35,6 +35,11 @@ X_CT0_MISSING_HINT = (
     "X Cookie 缺少 ct0（或 ct0 与 auth_token 不匹配）：请从同一浏览器的 x.com Cookie 中"
     "同时复制 auth_token 和 ct0，按「auth_token=…; ct0=…」格式粘贴后重新嗅探"
 )
+X_UNDERAGE_HINT = (
+    "Cookie 已生效，但 X 判定该账号未满 18 岁或未填写出生日期，拒绝返回敏感媒体："
+    "请在 X「设置 → 你的账号 → 账号信息 → 出生日期」填写真实生日（需满 18 岁），"
+    "并在「隐私与安全 → 你看到的内容」开启「显示可能含敏感内容的媒体」后重新嗅探"
+)
 
 
 def _cookie_root_domain(url: str) -> str:
@@ -108,11 +113,30 @@ def apply_cookie_header_to_ydl(
             ydl.cookiejar.set_cookie(cookie)
 
 
+# yt-dlp 自己发出的、与我们注入 Cookie 方式或环境有关的技术性提示，绝不代表"需要登录"。
+# 例：注入 Cookie 头时 yt-dlp 会打印 "Deprecated Feature: Passing cookies as a header ..."。
+_YTDLP_NOISE_PATTERNS = (
+    "deprecated feature: passing cookies as a header",
+    "ffmpeg not found",
+    "ffmpeg is not installed",
+    "requested formats are incompatible",
+    "your python version",
+    "unsupported url",
+)
+
+
+def _is_ytdlp_noise(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(k in low for k in _YTDLP_NOISE_PATTERNS)
+
+
 def translate_ytdlp_warnings(raw_warnings: list[str]) -> list[str]:
     """Convert key yt-dlp extractor warnings (preview-only / login / supporter-only) into clear Chinese notices."""
     out: list[str] = []
     seen: set[str] = set()
     for msg in raw_warnings:
+        if _is_ytdlp_noise(msg):
+            continue
         low = msg.lower()
         translated: str | None = None
         if any(k in low for k in ("supporter-only", "preview", "试看", "充电", "members-only", "member-only")):
@@ -136,6 +160,8 @@ def translate_ytdlp_error(url: str, message: str, *, has_cookie: bool) -> str | 
     if _is_x_url(url):
         if "csrf" in low:
             return X_CT0_MISSING_HINT
+        if "underage" in low or "nostatedage" in low:
+            return X_UNDERAGE_HINT
         if any(k in low for k in ("nsfw", "requires authentication", "age-restricted")):
             return X_COOKIE_REJECTED_HINT if has_cookie else X_SENSITIVE_HINT
         if "no video could be found" in low:

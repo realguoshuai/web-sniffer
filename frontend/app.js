@@ -9,6 +9,7 @@ import {
 
 const HISTORY_KEY = "saveflow_history_v1";
 const THEME_KEY = "saveflow_theme_v1";
+const COOKIE_KEY = "saveflow_cookie_v1";
 const MIN_HD_DIMENSION = 150;
 const PHOTO_SHARE_WARN_BYTES = 200 * 1024 * 1024;
 const INLINE_FILE_PROGRESS_LIMIT_BYTES = 150 * 1024 * 1024;
@@ -66,6 +67,8 @@ const els = {
   screenshotBtn: document.getElementById("screenshot-btn"),
   cookieToggleBtn: document.getElementById("cookie-toggle-btn"),
   cookieDrawer: document.getElementById("cookie-drawer"),
+  cookieSavedBadge: document.getElementById("cookie-saved-badge"),
+  cookieClearBtn: document.getElementById("cookie-clear-btn"),
   mobileModeToggle: document.getElementById("mobile-mode-toggle"),
   customCookieInput: document.getElementById("custom-cookie-input"),
   bgTasksPanel: document.getElementById("bg-tasks-panel"),
@@ -163,6 +166,91 @@ els.cookieToggleBtn.addEventListener("click", () => {
   els.cookieToggleBtn.classList.toggle("active", open);
   els.cookieToggleBtn.setAttribute("aria-expanded", String(open));
   if (open) els.customCookieInput.focus();
+});
+
+function loadSavedCookie() {
+  try {
+    return localStorage.getItem(COOKIE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Normalize a pasted cookie so the user can paste straight from devtools without cleanup:
+ * strips a leading "Cookie:" header name, unwraps surrounding quotes, and flattens line breaks
+ * into a single "a=1; b=2" header. Empty pairs are dropped.
+ */
+function normalizeCookie(raw) {
+  let text = (raw || "").replace(/\r\n?/g, "\n").trim();
+  if (!text) return "";
+  text = text.replace(/^cookie\s*:\s*/i, "");
+  text = text.replace(/\n[\s]*/g, "; ");
+  if (
+    (text.startsWith('"') && text.endsWith('"')) ||
+    (text.startsWith("'") && text.endsWith("'"))
+  ) {
+    text = text.slice(1, -1);
+  }
+  return text
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part && part.includes("="))
+    .join("; ");
+}
+
+function persistCookie(raw) {
+  const value = normalizeCookie(raw);
+  try {
+    if (value) {
+      localStorage.setItem(COOKIE_KEY, value);
+    } else {
+      localStorage.removeItem(COOKIE_KEY);
+    }
+  } catch {
+    // Storage may be unavailable (private mode / quota); cookie then lives only for this page load.
+  }
+  syncCookieUi(value);
+}
+
+function syncCookieUi(value) {
+  const hasValue = Boolean((value || "").trim());
+  els.cookieSavedBadge.classList.toggle("hidden", !hasValue);
+  // Mark the pill so the user can tell a cookie is remembered without opening the drawer.
+  els.cookieToggleBtn.classList.toggle("has-cookie", hasValue);
+  els.cookieToggleBtn.title = hasValue ? "已记住 Cookie（点击查看或修改）" : "";
+}
+
+function initSavedCookie() {
+  const saved = loadSavedCookie();
+  if (saved) {
+    els.customCookieInput.value = saved;
+  }
+  syncCookieUi(saved);
+}
+
+/** Current cookie in header form (normalized), regardless of how it was pasted. */
+function currentCookie() {
+  return normalizeCookie(els.customCookieInput.value);
+}
+
+els.customCookieInput.addEventListener("input", () => {
+  persistCookie(els.customCookieInput.value);
+});
+
+// Show the cleaned one-line form once the user leaves the field, so what runs is what they see.
+els.customCookieInput.addEventListener("blur", () => {
+  const normalized = currentCookie();
+  if (normalized !== els.customCookieInput.value) {
+    els.customCookieInput.value = normalized;
+    persistCookie(normalized);
+  }
+});
+
+els.cookieClearBtn.addEventListener("click", () => {
+  els.customCookieInput.value = "";
+  persistCookie("");
+  showToast("已清除记住的 Cookie", 2200);
 });
 
 let toastTimer = null;
@@ -304,7 +392,7 @@ function setBusy(busy, title = "正在深度嗅探网页资源...", sub = "自�
 }
 
 function getRequestPayload(url, { forceBrowser = false } = {}) {
-  const cookie = els.customCookieInput.value.trim();
+  const cookie = currentCookie();
   const payload = {
     url,
     mobile_mode: els.mobileModeToggle.checked,
@@ -1148,7 +1236,7 @@ function enqueueBgDownloadTask({ item, mode, modeLabel, runner }) {
     mode,
     modeLabel,
     sourcePageUrl: state.result?.page_url || els.urlInput.value.trim() || "",
-    cookieSnapshot: els.customCookieInput.value.trim(),
+    cookieSnapshot: currentCookie(),
     status: "queued",
     saved: false,
     cancelled: false,
@@ -3031,7 +3119,7 @@ async function runNovelInspect() {
   syncClearButton();
   setBusy(true, "正在解析小说完整目录...", "自动识别 GBK / UTF-8 编码并合并分页目录");
   try {
-    const cookie = els.customCookieInput.value.trim();
+    const cookie = currentCookie();
     const info = await apiJson("/api/novel/inspect", {
       method: "POST",
       body: JSON.stringify({ url, custom_cookie: cookie || null }),
@@ -3278,5 +3366,6 @@ function initDesktopHeartbeat() {
 // Boot
 initDesktopHeartbeat();
 initTheme();
+initSavedCookie();
 renderHistory();
 checkAuth().catch((err) => showToast(err.message || "初始化失败", 3500));
